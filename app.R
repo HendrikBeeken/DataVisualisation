@@ -118,7 +118,7 @@ eval_thresholds <- function(df, kind) {
   }
   truth <- lapply(lab, function(j) !is.na(val$barcode) & val$barcode == pend$barcode[j])
 
-  bind_rows(lapply(THR_SEQ, function(t) {
+  res <- bind_rows(lapply(THR_SEQ, function(t) {
     above <- colSums(S >= t / 100)
     out <- data.frame(
       Threshold = t,
@@ -137,6 +137,12 @@ eval_thresholds <- function(df, kind) {
     }
     out
   }))
+  # Best match score per pending item (Overview triage, "highest match" sort)
+  attr(res, "best") <- if (nrow(pend) && nrow(val))
+    setNames(apply(matrix(S, nrow = nrow(val)), 2, max, na.rm = TRUE), pend$pid) else numeric(0)
+  # Step 2 scores an exact barcode match as 100%, so do the same here
+  if (length(lab)) attr(res, "best")[lab] <- 1
+  res
 }
 
 # Knee of the candidates curve (Kneedle): on log10(candidates + 1), normalise
@@ -175,6 +181,41 @@ NUTR <- data.frame(
 )
 nutr_differs <- function(a, b, tol) {
   !is.na(a) & !is.na(b) & abs(a - b) > pmax(tol, 0.10 * pmax(abs(a), abs(b)))
+}
+
+# Clinical plausibility per 100 g: (a) protein + carbs + fat <= 100 g and
+# (b) listed kcal within ±15% of Atwater 4·P + 4·C + 9·F. Needs P, C and F.
+nutr_plausibility <- function(v) {
+  g <- function(k) suppressWarnings(as.numeric(if (is.null(v[[k]])) NA else v[[k]]))
+  p <- g("protein"); cb <- g("carbohydrates"); f <- g("fat"); e <- g("energy")
+  out <- list(checked = FALSE, ok = TRUE, over100 = FALSE, kcal_off = FALSE,
+              atwater = NA_real_, kcal = e, sum = NA_real_)
+  if (anyNA(c(p, cb, f))) return(out)
+  out$checked <- TRUE
+  out$sum     <- p + cb + f
+  out$atwater <- 4 * p + 4 * cb + 9 * f
+  out$over100 <- out$sum > 100
+  out$kcal_off <- !is.na(e) && abs(e - out$atwater) > 0.15 * max(out$atwater, 1)
+  out$ok <- !(out$over100 || out$kcal_off)
+  out
+}
+
+# Terracotta badge for one or more nutrition sets: list(pending = v, candidate = v)
+plaus_badge <- function(sides) {
+  res <- lapply(sides, nutr_plausibility)
+  bad <- Filter(function(r) !r$ok, res)
+  if (!length(bad)) return(NULL)
+  line <- function(n, r) paste0(
+    if (length(sides) > 1) paste0(n, ": ") else "",
+    "Atwater (4×P + 4×C + 9×F) = ", round(r$atwater), " kcal vs listed ",
+    if (is.na(r$kcal)) "—" else round(r$kcal), " kcal",
+    if (!is.na(r$kcal) && r$atwater > 0) sprintf(" (%+.0f%%)", 100 * (r$kcal - r$atwater) / r$atwater) else "",
+    sprintf("; P + C + F = %.1f g", r$sum), if (r$over100) " (> 100 g)" else "")
+  tip <- paste(mapply(line, names(bad), bad), collapse = "\n")
+  lbl <- if (all(vapply(bad, function(r) r$over100 && !r$kcal_off, logical(1))))
+           "Macros > 100 g — verify label" else "Macro/kcal mismatch — verify label"
+  if (length(sides) > 1 && length(bad) == 1) lbl <- paste0(lbl, " (", names(bad), ")")
+  span(class = "plaus-badge", title = tip, icon("triangle-exclamation"), lbl)
 }
 
 # -- Open Food Facts (on demand, cached per session process) -------------------
@@ -246,7 +287,8 @@ KEYWORDS <- list(
     wholegrain = "volkoren|whole ?grain|complet"),
   flavour = c(
     chocolate = "choco|cacao|cocoa", vanilla = "vanill", strawberry = "aardbei|strawberr|fraise",
-    raspberry = "framboo?s|rasp?berr|framboise",   # also catches the common "rasberry" typo hazelnut = "hazelno|hazelnut|noisette",
+    raspberry = "framboo?s|rasp?berr|framboise",   # also catches the common "rasberry" typo
+    hazelnut = "hazelno|hazelnut|noisette",
     lemon = "citroen|lemon|citron", orange = "sinaasappel|\\borange|naranja",
     banana = "banaan|banan", cherry = "\\bkers|cherr|cerise", peach = "perzik|peach|pêche",
     mango = "mango|mangue", coconut = "kokos|coconut|coco\\b", caramel = "karamel|caramel",
@@ -262,6 +304,58 @@ KW_FLAT <- unlist(lapply(names(KEYWORDS), function(g)
 find_keywords <- function(txt) {
   if (is.null(txt) || is.na(txt)) return(character(0))
   names(KW_FLAT)[vapply(KW_FLAT, function(p) grepl(p, txt, ignore.case = TRUE, perl = TRUE), logical(1))]
+}
+
+# -- Clinical flags for Step 3 ------------------------------------------------
+# Dietary / allergen cues, macro claims, product form and pack size parsed from a
+# product name (case-insensitive). Returns a data.frame(key, label, group):
+# `key` is what the two sides are compared on, `label` what the pill shows.
+CLINICAL_FLAGS <- list(
+  diet = c(
+    "Lactose-free (L)"    = "\\(L\\)|lactosevrij",
+    "Gluten-free"         = "no gluten|glutenvrij|\\(G\\)",
+    "Sugar-free"          = "suikervrij|\\bzero\\b",
+    "Vegan"               = "\\bvegan|plantaardig"),
+  macro = c(
+    "Low-carb"            = "koolhydraatarm",
+    "Reduced-carb"        = "koolhydraat\\s*verlaagd",
+    "High-carb"           = "koolhydraatrijk",
+    "High-protein"        = "eiwitrijk|protein",
+    "Reduced-fat / Light" = "\\bmager|\\blight\\b|\\bhalfvol",
+    "Wholegrain"          = "volkoren|meergranen"),
+  form = c(
+    "Powder/Mix"          = "poeder|\\bmix\\b",
+    "Drink"               = "drank",
+    "Sauce"               = "saus\\b|\\bsaus|\\bsauce",
+    "Bread"               = "brood",
+    "Pudding"             = "pudding")
+)
+PACK_RX <- "\\b(\\d+(?:[.,]\\d+)?)\\s*(g|gr|kg|ml|cl|l)\\b"
+
+extract_clinical_flags <- function(product_name) {
+  empty <- data.frame(key = character(), label = character(), group = character(), stringsAsFactors = FALSE)
+  if (is.null(product_name) || length(product_name) == 0 || is.na(product_name[1]) || !nzchar(product_name[1]))
+    return(empty)
+  txt <- as.character(product_name[1])
+  out <- do.call(rbind, lapply(names(CLINICAL_FLAGS), function(g) {
+    pats <- CLINICAL_FLAGS[[g]]
+    hit  <- vapply(pats, function(p) grepl(p, txt, ignore.case = TRUE, perl = TRUE), logical(1))
+    if (!any(hit)) return(NULL)
+    data.frame(key = names(pats)[hit], label = names(pats)[hit], group = g, stringsAsFactors = FALSE)
+  }))
+  if (is.null(out)) out <- empty
+  # Pack sizes: compare on the amount in g / ml, so "0,5 kg" and "500 g" match
+  m <- regmatches(txt, gregexpr(PACK_RX, txt, ignore.case = TRUE, perl = TRUE))[[1]]
+  if (length(m)) {
+    num  <- as.numeric(sub(",", ".", sub(PACK_RX, "\\1", m, ignore.case = TRUE, perl = TRUE)))
+    unit <- tolower(sub(PACK_RX, "\\2", m, ignore.case = TRUE, perl = TRUE))
+    base <- num * c(g = 1, gr = 1, kg = 1000, ml = 1, cl = 10, l = 1000)[unit]
+    bu   <- ifelse(unit %in% c("g", "gr", "kg"), "g", "ml")
+    out  <- rbind(out, data.frame(key = paste0("pack:", base, bu),
+                                  label = paste(sub(",", ".", format(num, drop0trailing = TRUE)), unit),
+                                  group = "pack", stringsAsFactors = FALSE))
+  }
+  out[!duplicated(out$key), , drop = FALSE]
 }
 
 # Escape a name, then bold every keyword hit
@@ -312,6 +406,10 @@ mojibake_repairs <- function(df) {
 
 # Helper: classify a comparison cell (pending vs candidate)
 # Returns list(cls, pv_disp, cv_disp)
+# Step 3 only paints a difference orange when it matters for the decision:
+# another brand, barcode or category means another product. Names differ by
+# design (that's what fuzzy matching tolerates) and the source is bookkeeping.
+CMP_IMPORTANT <- c("brands", "barcode", "categories")
 classify_cell <- function(pv_raw, cv_raw, field = NULL) {
   nm <- function(x) {
     s <- trimws(as.character(x))
@@ -320,19 +418,17 @@ classify_cell <- function(pv_raw, cv_raw, field = NULL) {
   pm <- nm(pv_raw); cm <- nm(cv_raw)
   pv <- if (pm) "—" else as.character(pv_raw)
   cv <- if (cm) "—" else as.character(cv_raw)
+  norm <- function(x) tolower(gsub("\\s+", " ", trimws(x)))
 
-  cls <- if (pm && cm) {
-    "cmp-neutral"               # both missing  → slate grey (—)
-  } else if (!pm && !cm && pv == cv) {
-    "cmp-match"                 # exact match   → brand green
-  } else if (pm && !cm) {
-    if (!is.null(field) && field == "barcode") "cmp-info" else "cmp-diff"
-    # pending has no barcode but candidate does → neutral slate (context, not an error)
-    # other fields → terracotta
-  } else if (!pm && cm) {
-    "cmp-diff"                  # candidate missing, pending has value → terracotta
+  # Orange only for a real difference, so it stands out; everything else stays quiet
+  cls <- if (pm || cm) {
+    "cmp-neutral"               # one or both sides missing → grey, nothing to compare
+  } else if (norm(pv) == norm(cv)) {
+    "cmp-match"                 # same value (ignoring case / spacing) → plain text
+  } else if (is.null(field) || field %in% CMP_IMPORTANT) {
+    "cmp-diff"                  # a difference that changes the decision → orange
   } else {
-    "cmp-diff"                  # values differ → terracotta
+    "cmp-match"                 # differs, but expected / not decisive (name wording, source) → plain
   }
   list(cls = cls, pv = pv, cv = cv)
 }
@@ -350,8 +446,8 @@ PAL <- list(
   missing     = "#94A3B8",  # missing values (—)
   bar_muted   = "#CBD5E1",  # de-emphasised data marks
   grid        = "#F1F5F9",  # minimal gridlines
-  primary     = "#1B4332",  # brand / action
-  brand_soft  = "#ECFDF5",  # soft brand tint
+  primary     = "#3B8FD9",  # brand / action
+  brand_soft  = "#EAF4FD",  # soft brand tint
   accent      = "#D95D39",  # alert / focus
   accent_soft = "#FBEAE4"   # soft accent tint
 )
@@ -426,45 +522,35 @@ app_css <- tags$style(HTML(paste0("
                              background: #FFFFFF !important; margin: 4px 0; }
 
   @media (min-width: 992px) {
-    /* Collapsed to a 68px icon rail; expands over the page on hover / keyboard focus */
+    /* Fixed 68px icon rail; every item carries a short label under its icon */
     body { padding-left: 68px; }
     .navbar {
       position: fixed; top: 0; left: 0; bottom: 0; width: 68px; z-index: 1030;
-      padding: 1.25rem .9rem 1rem; align-items: stretch; overflow: hidden;
-      transition: width .22s ease, box-shadow .22s ease;
+      padding: 1rem 0 .8rem; align-items: stretch; overflow: hidden;
     }
-    .navbar:hover, .navbar:has(:focus-visible) { width: 236px; box-shadow: 6px 0 24px rgba(15, 23, 42, .18); }
-    .navbar .nav-link, .navbar .btn-tour, .navbar-brand { white-space: nowrap; }
-    .brand-text, .nav-section { transition: opacity .15s ease; }
-    .navbar:not(:hover):not(:has(:focus-visible)) .brand-text,
-    .navbar:not(:hover):not(:has(:focus-visible)) .nav-section { opacity: 0; }
-    .navbar:not(:hover):not(:has(:focus-visible)) .nav-link { color: transparent !important; }
-    .navbar:not(:hover):not(:has(:focus-visible)) .nav-link i { color: rgba(255,255,255,.8); }
-    .navbar:not(:hover):not(:has(:focus-visible)) .nav-link.active i { color: var(--primary); }
-    .navbar:not(:hover):not(:has(:focus-visible)) .btn-tour { justify-content: flex-start; padding-left: 11px; color: transparent !important; }
-    .navbar:not(:hover):not(:has(:focus-visible)) .btn-tour i { color: #FFFFFF; }
     .navbar > .container-fluid { flex-direction: column; align-items: stretch; height: 100%; padding: 0; flex-wrap: nowrap; }
-    .navbar-header { padding: 0 .1rem 1.1rem; margin-bottom: .9rem; border-bottom: 1px solid rgba(255,255,255,.12); }
-    .navbar-brand { margin: 0; padding: 0; white-space: normal; line-height: 1.15; }
-    .navbar-collapse { display: flex !important; flex: 1; align-items: stretch; }
-    .navbar-nav { flex-direction: column !important; width: 100%; height: 100%; gap: 0; }
-    .nav-section { display: block; font-size: .66rem; font-weight: 600; letter-spacing: .09em;
-                   text-transform: uppercase; color: rgba(255,255,255,.45); padding: 0 .85rem .45rem; }
+    .navbar-header, .navbar-brand:empty { display: none; }
+    .navbar-collapse { display: flex !important; flex: 1; align-items: stretch; width: 100%;
+                       border-top: none !important; box-shadow: none !important; }
+    .navbar-nav { flex-direction: column !important; width: 100%; height: 100%; gap: 2px; padding: 0 6px; }
+    .navbar-nav .nav-item { width: 100%; }
     .navbar-nav .bslib-nav-spacer { flex: 1; }
-    .navbar-collapse { border-top: none !important; box-shadow: none !important; }
+    .nav-section { display: none !important; }
+    .navbar-nav .nav-link, .navbar-nav .btn-tour {
+      flex-direction: column; justify-content: center; gap: 4px; width: 100%;
+      padding: 9px 2px 7px !important; margin: 0; border-radius: 10px; text-align: center;
+      font-size: 11px !important; font-weight: 600; line-height: 1.1; letter-spacing: .01em; white-space: nowrap;
+    }
+    .navbar-nav .nav-link i, .navbar-nav .btn-tour i { width: auto; font-size: 1.05rem; margin: 0 !important; }
+    .navbar-nav .nav-link:not(.active) { color: rgba(255,255,255,.82) !important; }
+    .navbar-nav .btn-tour { border: none !important; background: transparent !important; color: rgba(255,255,255,.82) !important; }
+    .navbar-nav .btn-tour:hover { background: rgba(255,255,255,.08) !important; color: #FFFFFF !important; }
+    .navbar-nav li:has(#tour_btn) { padding-top: .6rem; border-top: 1px solid rgba(255,255,255,.14); }
     /* narrower content area: slimmer KPI tiles so the filter bar stays on one row */
     .filter-bar .kpi-card { padding: .4rem .7rem !important; gap: .55rem; }
     .filter-bar .kpi-circle.sm { width: 32px; height: 32px; font-size: .78rem; }
     .filter-bar .kpi-num.sm { font-size: 1.15rem; }
     .filter-bar .kpi-lbl { font-size: .68rem; margin-top: 1px; }
-    .navbar-nav li:has(#tour_btn) { padding-top: .9rem; border-top: 1px solid rgba(255,255,255,.12); }
-    /* inner content keeps its expanded width and is clipped by the rail */
-    .navbar-header, .navbar-collapse { width: 207px; min-width: 207px; }
-    .navbar-nav .nav-item { width: 100%; }
-    .navbar .nav-link, .navbar .btn-tour { width: 100%; transition: width .22s ease, color .15s, background .15s; }
-    .navbar:not(:hover):not(:has(:focus-visible)) .nav-link,
-    .navbar:not(:hover):not(:has(:focus-visible)) .btn-tour { width: 40px; overflow: hidden; }
-    .navbar-nav .btn-tour { width: 100%; justify-content: center; }
   }
 
   /* ---- Top filter bar ---- */
@@ -542,6 +628,8 @@ app_css <- tags$style(HTML(paste0("
   .val-grid.split .val-reveal { opacity: 1; }
   .val-grid:not(.split) .val-reveal { display: none; }   /* expanded queue: no Step 2 underneath */
   .val-left, .val-right { min-width: 0; transition: all 0.25s ease; }
+  /* Validation workspace: tighter vertical rhythm so it fits ~900px */
+  .val-grid .pg-card, .val-grid .dec-card { margin-bottom: 10px; }
   .val-right { opacity: 0; visibility: hidden; transform: translateX(16px); overflow: hidden; }
   .val-grid.split .val-right { opacity: 1; visibility: visible; transform: none; overflow: visible; }
   @media (max-width: 991px) { .val-grid.split { grid-template-columns: minmax(0, 1fr); row-gap: 1rem; } }
@@ -587,14 +675,18 @@ app_css <- tags$style(HTML(paste0("
   }
 
   /* Comparison table (Step 3) */
-  .cmp-tbl { width: 100%; border-collapse: collapse; font-size: .8rem; }
+  .cmp-tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
   .cmp-tbl th {
-    background: var(--bg); padding: .36rem .6rem;
+    background: var(--bg); padding: 4px 10px;
     font-weight: 600; border: 1px solid var(--border); color: var(--slate);
   }
-  .cmp-tbl td { padding: .28rem .6rem; border: 1px solid var(--border); color: var(--text); }
-  .cmp-match   { color: var(--primary) !important; font-weight: 600; }
-  .cmp-diff    { color: var(--accent)  !important; font-weight: 600; }
+  .cmp-tbl td { padding: 4px 10px; border: 1px solid var(--border); color: var(--text); line-height: 1.3; }
+  .cmp-tbl .cs-sep { color: var(--missing); margin: 0 .35em; }
+  .cmp-tbl .cs-src { color: var(--muted); }
+  .cmp-match   { color: var(--text) !important; }
+  .cmp-diff    { color: var(--accent) !important; font-weight: 700; }
+  td.cmp-diff  { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+  .nut-item .cmp-diff { background: var(--accent-soft); border-radius: 4px; padding: 0 4px; }
   .cmp-neutral { color: var(--missing) !important; }
   .cmp-info    { color: var(--slate)   !important; font-weight: 600; }
 
@@ -607,12 +699,21 @@ app_css <- tags$style(HTML(paste0("
   .dec-card { border-radius: 14px; overflow: hidden; margin-bottom: 1rem; border: 1px solid var(--border); }
   .dec-hdr {
     background: var(--primary); color: #FFFFFF;
-    padding: .7rem 1.1rem; font-weight: 600; font-size: .86rem;
+    padding: .5rem .6rem .5rem 1.1rem; font-weight: 600; font-size: .86rem;
+    display: flex; align-items: center; justify-content: space-between; gap: .75rem;
   }
+  /* Confirm lives in the header: fixed position whichever card is chosen */
+  #confirm_decision.btn-confirm-hdr {
+    background: #FFFFFF !important; color: var(--primary) !important; border: 1px solid #FFFFFF !important;
+    font-weight: 700; font-size: .82rem; padding: .32rem .9rem; border-radius: 8px; flex-shrink: 0;
+    display: inline-flex; align-items: center; gap: .4rem; box-shadow: 0 1px 3px rgba(15, 23, 42, .18);
+  }
+  #confirm_decision.btn-confirm-hdr:hover { filter: none; background: var(--brand-soft) !important; }
+  #confirm_decision.btn-confirm-hdr:focus-visible { outline: 2px solid #FFFFFF; outline-offset: 2px; }
   .dec-body { background: var(--card); padding: .9rem 1.1rem; }
   .shiny-input-container .radio label { font-size: .83rem; }
   .form-check-input:checked { background-color: var(--primary); border-color: var(--primary); }
-  .form-check-input:focus { box-shadow: 0 0 0 .2rem rgba(27,67,50,.2); border-color: var(--primary); }
+  .form-check-input:focus { box-shadow: 0 0 0 .2rem rgba(59,143,217,.2); border-color: var(--primary); }
 
   /* Primary action */
   #confirm_decision, .btn-primary {
@@ -665,7 +766,7 @@ app_css <- tags$style(HTML(paste0("
   #encoding_issues_table tbody tr { cursor: pointer; }
 
   /* One selection style everywhere (Step 1, Step 2, Data Quality, Step 4 cards):
-     #ECFDF5 tint + 2px #1B4332 outline. DataTables 2 paints rows with inset
+     #EAF4FD tint + 2px #3B8FD9 outline. DataTables 2 paints rows with inset
      box-shadows, so the outline is drawn the same way: top/bottom on every
      cell, plus left/right on the first/last cell. */
   table.dataTable tbody tr.selected > * {
@@ -699,6 +800,12 @@ app_css <- tags$style(HTML(paste0("
                 font-variation-settings: 'opsz' 144, 'SOFT' 50; }
   .dash-sub { font-size: .86rem; color: var(--muted); margin: 0; }
   .dash-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
+  /* Dataset switcher: Text vs Numerical sections */
+  .dash-sets .nav-pills { display: inline-flex; gap: .25rem; padding: .25rem; margin-bottom: .6rem;
+                            background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
+  .dash-sets .nav-pills .nav-link { border-radius: 9px; font-size: .84rem; font-weight: 600; color: var(--muted);
+                                      padding: .4rem .95rem; display: inline-flex; gap: .45rem; align-items: center; }
+  .dash-sets .nav-pills .nav-link.active { background: var(--primary) !important; color: #FFFFFF !important; }
   .btn-dash-primary { background: var(--primary) !important; color: #FFFFFF !important; border: none !important;
                       border-radius: 10px; font-weight: 600; font-size: .84rem; padding: .5rem 1rem;
                       display: inline-flex; flex-direction: row-reverse; gap: .5rem; align-items: center; }
@@ -708,18 +815,40 @@ app_css <- tags$style(HTML(paste0("
 
   .dash-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; margin-bottom: 1rem; }
   @media (max-width: 1100px) { .dash-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  .dash-kpi { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 1rem 1.1rem;
+  .dash-kpi { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 12px 16px;
               display: flex; gap: .9rem; align-items: center; transition: transform .2s, box-shadow .2s; }
   .dash-kpi:hover { transform: translateY(-2px); box-shadow: 0 8px 22px rgba(15, 23, 42, .07); }
   .dash-kpi-icon { width: 46px; height: 46px; border-radius: 12px; display: flex; align-items: center;
                    justify-content: center; font-size: 1rem; flex-shrink: 0; }
-  /* KPI tone: a thin coloured top rule instead of icon tiles */
+  /* KPI cards: plain white, no coloured top rule */
   .dash-kpi, .kpi-card { position: relative; overflow: hidden; }
-  .tone-alert::before, .tone-neutral::before, .tone-brand::before {
-    content: ''; position: absolute; left: 0; right: 0; top: 0; height: 3px; }
-  .tone-alert::before   { background: var(--accent); }
-  .tone-neutral::before { background: var(--missing); }
-  .tone-brand::before   { background: var(--primary); }
+  .triage-list { display: flex; flex-direction: column; gap: 8px; }
+  .triage-row { display: flex; align-items: center; gap: .8rem; width: 100%; text-align: left; cursor: pointer;
+                background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+                transition: border-color .15s, background .15s; }
+  .triage-row:hover:not([disabled]), .triage-row:focus-visible { border-color: var(--primary); background: var(--grid); outline: none; }
+  .triage-row[disabled] { cursor: default; opacity: .55; }
+  .triage-row .tr-ico { width: 34px; height: 34px; border-radius: 9px; display: inline-flex; align-items: center;
+                        justify-content: center; flex-shrink: 0; font-size: .9rem; }
+  .triage-row.tone-acc .tr-ico { background: var(--accent-soft); color: var(--accent); }
+  .triage-row.tone-pri .tr-ico { background: var(--brand-soft); color: var(--primary); }
+  .triage-row .tr-txt { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+  .triage-row .tr-title { font-size: .84rem; font-weight: 600; color: var(--text); }
+  .triage-row .tr-sub { font-size: .72rem; color: var(--muted); }
+  .triage-row .tr-go { color: var(--primary); font-size: .75rem; font-weight: 600; flex-shrink: 0; }
+  .dash-kpi-click { cursor: pointer; }
+  .dash-kpi-click:hover, .dash-kpi-click:focus-visible { border-color: var(--primary); outline: none; }
+  .dash-kpi-go { margin-left: auto; align-self: flex-start; font-size: .72rem; font-weight: 600; color: var(--primary);
+                 display: inline-flex; gap: .3rem; align-items: center; }
+  .done-list { list-style: none; margin: 0; padding: 0; }
+  .done-list li { display: flex; align-items: center; gap: .7rem; padding: .55rem .2rem; border-bottom: 1px solid var(--border); font-size: .82rem; }
+  .done-list li:last-child { border-bottom: none; }
+  .done-list .dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+  .done-list .nm { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+  .done-list .t { color: var(--muted); font-size: .72rem; margin-left: auto; font-variant-numeric: tabular-nums; }
+  .dcard-prev { display: inline-block; font-size: .64rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+                color: var(--primary); background: var(--brand-soft); border: 1px solid var(--primary);
+                border-radius: 999px; padding: 1px 7px; margin-left: .3rem; }
   .dash-kpi-num { font-size: 1.7rem; font-weight: 700; line-height: 1.05; color: var(--text); font-variant-numeric: tabular-nums; }
   .dash-kpi-lbl { font-size: .76rem; font-weight: 600; color: var(--text); margin-top: 2px; }
   .dash-kpi-sub { font-size: .7rem; color: var(--muted); }
@@ -750,7 +879,7 @@ app_css <- tags$style(HTML(paste0("
                 height: 100%; min-height: 180px; color: var(--muted); font-size: .82rem; gap: .35rem; }
   .dash-empty i { font-size: 1.4rem; color: var(--bar-muted); }
 
-  /* Every card header (all tabs) shares Step 4's filled green header */
+  /* Every card header (all tabs) shares Step 4's filled blue header */
   .pg-hdr { background: var(--primary); color: #FFFFFF; border-bottom: none; }
   .pg-hdr .text-muted { color: rgba(255,255,255,.75) !important; }
   .pg-hdr .q-badge { background: rgba(255,255,255,.12); color: #FFFFFF; border-color: rgba(255,255,255,.35); }
@@ -796,8 +925,11 @@ app_css <- tags$style(HTML(paste0("
     display: inline-block; border-radius: 999px; padding: 1px 8px; margin: 1px 3px 1px 0;
     font-size: .7rem; font-weight: 600; white-space: nowrap;
   }
-  .kw-same { background: var(--brand-soft); color: var(--primary); border: 1px solid var(--brand-soft); }
-  .kw-diff { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent); }
+  .kw-same { background: var(--grid); color: var(--slate); border: 1px solid var(--border); }
+  .kw-diff { background: var(--accent-soft); color: #D95D39; border: 1px solid #D95D39; }
+  .kw-match { background: rgba(27, 67, 50, .08); color: #1B4332; border: 1px solid #1B4332; }
+  .kw-pills { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+  .kw-pills .kw-pill { margin: 0; }
   .cmp-tbl tr.cmp-section td {
     background: var(--bg); color: var(--slate); font-size: .7rem; font-weight: 700;
     text-transform: uppercase; letter-spacing: .06em; padding-top: .45rem;
@@ -810,9 +942,9 @@ app_css <- tags$style(HTML(paste0("
   .nut-head { display: flex; justify-content: space-between; gap: .5rem; flex-wrap: wrap;
               font-size: .7rem; color: var(--muted); margin-bottom: .3rem; }
   .nut-head b { color: var(--slate); text-transform: uppercase; letter-spacing: .06em; }
-  .nut-grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 1.2rem; row-gap: 2px; }
+  .nut-grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 1.2rem; row-gap: 0; }
   .nut-item { display: grid; grid-template-columns: 1fr auto auto; gap: .5rem; align-items: baseline;
-              font-size: .78rem; padding: 2px 0; border-bottom: 1px solid var(--border); }
+              font-size: .78rem; padding: 2px 0; line-height: 1.25; border-bottom: 1px solid var(--border); }
   .nut-item .nut-lbl { color: var(--slate); }
   .nut-item .nut-lbl small { color: var(--muted); }
   .nut-item .nut-p { color: var(--text); min-width: 3.2em; text-align: right; }
@@ -854,7 +986,7 @@ app_css <- tags$style(HTML(paste0("
   @media (max-width: 767px) { .dcard-grid { grid-template-columns: 1fr; } }
   .dcard { position: relative; display: flex; flex-direction: column; gap: .15rem; cursor: pointer;
            background: var(--card); border: 2px solid var(--border); border-radius: 12px;
-           padding: .7rem .8rem .65rem; margin: 0; transition: background .12s, border-color .12s; }
+           padding: 10px 12px; margin: 0; transition: background .12s, border-color .12s; }
   .dcard:hover { border-color: var(--missing); background: var(--grid); }
   .dcard:has(.dcard-input:checked) { background: var(--brand-soft); border-color: var(--primary); }
   .dcard:has(.dcard-input:focus-visible) { outline: 2px solid var(--primary); outline-offset: 2px; }
@@ -866,11 +998,30 @@ app_css <- tags$style(HTML(paste0("
                text-transform: uppercase; color: var(--primary); background: var(--brand-soft);
                border: 1px solid var(--primary); border-radius: 999px; padding: 0 .45rem; line-height: 1.5; }
   .dcard-why { font-size: .72rem; color: var(--muted); margin-bottom: .2rem; }
-  .confirm-row { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; margin-top: .2rem; }
-  .btn-confirm { font-weight: 600; padding: .5rem 1.4rem; font-size: .9rem; border-radius: 10px;
-                 box-shadow: 0 2px 6px rgba(27, 67, 50, .25); }
   .off-card { border: 1px solid var(--border); border-radius: 10px; padding: .6rem .8rem; margin-top: .6rem; font-size: .8rem; }
-  .off-card .off-title { font-weight: 600; color: var(--text); }
+  .off-card .off-title { font-weight: 600; color: var(--text); display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; }
+  .plaus-badge { display: inline-flex; align-items: center; gap: .3rem; font-size: .66rem; font-weight: 700;
+                 color: #D95D39; background: #FBEAE4; border: 1px solid #D95D39; border-radius: 999px;
+                 padding: 1px 8px; text-transform: none; letter-spacing: 0; cursor: help; white-space: nowrap; }
+  .nut-head .plaus-badge { margin-left: .45rem; }
+  .nut-src-btns { display: flex; flex-wrap: wrap; gap: .4rem; justify-content: flex-end; }
+  .nut-src-btns .btn { font-size: .76rem; }
+  .man-details { margin-top: .55rem; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .man-details > summary { cursor: pointer; padding: .45rem .7rem; font-size: .78rem; font-weight: 600; color: var(--primary);
+                           display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; list-style: none; }
+  .man-details > summary::-webkit-details-marker { display: none; }
+  .man-details > summary::before { content: '▸'; color: var(--muted); transition: transform .15s; }
+  .man-details[open] > summary::before { transform: rotate(90deg); }
+  .man-details .man-src { font-weight: 400; color: var(--muted); font-size: .72rem; }
+  .man-details .man-body { padding: 0 .7rem .6rem; }
+  .man-details .man-grid { grid-template-columns: repeat(7, 1fr); margin-top: 0; }
+  @media (max-width: 1399px) { .man-details .man-grid { grid-template-columns: repeat(4, 1fr); } }
+  .nubel-list { list-style: none; margin: .5rem 0 0; padding: 0; border: 1px solid var(--border); border-radius: 10px; }
+  .nubel-list li { display: flex; align-items: center; gap: .6rem; padding: .35rem .7rem; border-bottom: 1px solid var(--border); font-size: .78rem; }
+  .nubel-list li:last-child { border-bottom: none; }
+  .nubel-list .nb-name { font-weight: 600; color: var(--text); }
+  .nubel-list .nb-meta { color: var(--muted); font-size: .7rem; }
+  .nubel-list .btn { margin-left: auto; font-size: .72rem; padding: .1rem .55rem; }
   .btn-outline-primary { color: var(--primary) !important; border-color: var(--primary) !important; background: var(--card) !important; }
   .btn-outline-primary:hover { background: var(--brand-soft) !important; }
 
@@ -903,10 +1054,47 @@ app_css <- tags$style(HTML(paste0("
 ")))
 
 # -- 3. UI --------------------------------------------------------------------
+# Dashboard section for one dataset ("text" or "numeric"); output ids get the key as suffix
+DASH_SETS <- list(
+  text    = list(label = "Text dataset",      short = "text",      prefix = "T-", color = PAL$primary),
+  numeric = list(label = "Numerical dataset", short = "numerical", prefix = "N-", color = "#93C5EE")
+)
+dash_section_ui <- function(k) {
+  id <- function(x) paste0(x, "_", k)
+  kpi <- function(tone, d, key, lbl, click = FALSE)
+    div(class = paste("dash-kpi dash-anim", tone, if (click) "dash-kpi-click"), style = paste0("--d:", d, "s"),
+      role = if (click) "button", tabindex = if (click) "0",
+      onclick = if (click) sprintf("Shiny.setInputValue('dash_open_done', '%s', {priority: 'event'})", k),
+      onkeydown = if (click) "if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); this.click(); }",
+      div(div(class = "dash-kpi-num", span(id = id(paste0("dk_", key)), "0")),
+          div(class = "dash-kpi-lbl", lbl),
+          div(class = "dash-kpi-sub", textOutput(id(paste0("dk_", key, "_sub")), inline = TRUE))),
+      if (click) span(class = "dash-kpi-go", "Review", icon("chevron-right")))
+  card <- function(d, title, badge, body)
+    div(class = "pg-card dash-anim", style = paste0("--d:", d, "s"),
+      div(class = "pg-hdr", span(title), span(class = "q-badge", badge)),
+      div(class = "pg-body", body))
+  tagList(
+    div(class = "dash-kpis",
+      kpi("tone-alert",   .05, "pending", "Pending review"),
+      kpi("tone-neutral", .12, "ref",     "Validated reference"),
+      kpi("tone-brand",   .19, "done",    "Decisions this session", click = TRUE),
+      kpi("tone-alert",   .26, "issues",  "Data issues in queue")
+    ),
+    layout_columns(col_widths = c(8, 4), gap = "1rem",
+      card(.3,  "Pending queue by category", "Top 6", plotlyOutput(id("dash_cat"), height = "230px")),
+      card(.36, "Review progress", "This session", uiOutput(id("dash_progress")))
+    ),
+    layout_columns(col_widths = c(6, 6), gap = "1rem",
+      card(.42, "Where to start — Clinical triage", "Actions", uiOutput(id("dash_triage"))),
+      card(.48, "Completeness of pending records", "% filled", plotlyOutput(id("dash_complete"), height = "230px"))
+    )
+  )
+}
 ui <- page_navbar(
   id     = "main_nav",
   selected = "Dashboard",
-  title  = span(class = "brand-mark", icon("leaf")),
+  title  = NULL,
   window_title = "Food Validator",
   # Not fillable: in a fillable page each tab is a flex column that squeezes rows
   # to the window height, so fixed-height plots spilled onto the cards below.
@@ -1029,7 +1217,7 @@ ui <- page_navbar(
 
   # ---- TAB 0: Dashboard (landing page) ----------------------------------------
   nav_panel(
-    title = "Dashboard", icon = icon("gauge-high"),
+    title = "Overview", value = "Dashboard", icon = icon("gauge-high"),
 
     div(class = "dash-hero dash-anim",
       div(
@@ -1041,64 +1229,17 @@ ui <- page_navbar(
       )
     ),
 
-    # KPI tiles (numbers count up)
-    div(class = "dash-kpis",
-      div(class = "dash-kpi tone-alert dash-anim", style = "--d:.05s",
-        div(div(class = "dash-kpi-num", span(id = "dk_pending", "0")),
-            div(class = "dash-kpi-lbl", "Pending review"),
-            div(class = "dash-kpi-sub", textOutput("dk_pending_sub", inline = TRUE)))
-      ),
-      div(class = "dash-kpi tone-neutral dash-anim", style = "--d:.12s",
-        div(div(class = "dash-kpi-num", span(id = "dk_ref", "0")),
-            div(class = "dash-kpi-lbl", "Validated reference"),
-            div(class = "dash-kpi-sub", textOutput("dk_ref_sub", inline = TRUE)))
-      ),
-      div(class = "dash-kpi tone-brand dash-anim", style = "--d:.19s",
-        div(div(class = "dash-kpi-num", span(id = "dk_done", "0")),
-            div(class = "dash-kpi-lbl", "Decisions this session"),
-            div(class = "dash-kpi-sub", textOutput("dk_done_sub", inline = TRUE)))
-      ),
-      div(class = "dash-kpi tone-alert dash-anim", style = "--d:.26s",
-        div(div(class = "dash-kpi-num", span(id = "dk_issues", "0")),
-            div(class = "dash-kpi-lbl", "Data issues in queue"),
-            div(class = "dash-kpi-sub", textOutput("dk_issues_sub", inline = TRUE)))
-      )
-    ),
-
-    layout_columns(col_widths = c(7, 5), gap = "1rem",
-      div(class = "pg-card dash-anim", style = "--d:.3s",
-        div(class = "pg-hdr", span("Pending queue by category"), span(class = "q-badge", "Top 10")),
-        div(class = "pg-body", plotlyOutput("dash_cat", height = "262px"))
-      ),
-      div(class = "pg-card dash-anim", style = "--d:.36s",
-        div(class = "pg-hdr", span("Review progress"), span(class = "q-badge", "This session")),
-        div(class = "pg-body", uiOutput("dash_progress"))
-      )
-    ),
-
-    layout_columns(col_widths = c(6, 6), gap = "1rem",
-      div(class = "pg-card dash-anim", style = "--d:.42s",
-        div(class = "pg-hdr", span("Threshold trade-off"), span(class = "q-badge", textOutput("dash_thr_badge", inline = TRUE))),
-        div(class = "pg-body", plotlyOutput("dash_thr", height = "260px"))
-      ),
-      div(class = "pg-card dash-anim", style = "--d:.48s",
-        div(class = "pg-hdr", span("Completeness of pending records"), span(class = "q-badge", "% filled")),
-        div(class = "pg-body", plotlyOutput("dash_complete", height = "260px"))
-      )
-    ),
-
-    div(class = "pg-card dash-anim", style = "--d:.54s",
-      div(class = "pg-hdr", span("Recent decisions"), span(class = "q-badge", "Live")),
-      div(class = "pg-body",
-        layout_columns(col_widths = c(5, 7), gap = "1.25rem",
-          plotlyOutput("dash_mix", height = "200px"),
-          uiOutput("dash_recent")
-        )
+    # One section per dataset: text (names, brands, barcodes) vs numerical
+    # (nutrient values). Every KPI and chart below is scoped to its section.
+    div(class = "dash-sets dash-anim", style = "--d:.03s",
+      navset_pill(id = "dash_set",
+        nav_panel("Text dataset",      value = "text",    icon = icon("font"),        dash_section_ui("text")),
+        nav_panel("Numerical dataset", value = "numeric", icon = icon("chart-column"), dash_section_ui("numeric"))
       )
     )
   ),
   nav_panel(
-    title = "Validation", icon = icon("list-check"),
+    title = "Validate", value = "Validation", icon = icon("list-check"),
 
     # Top filter bar (W1-W4) — slider now in integer % (40-95)
     div(class = "filter-bar", id = "filter_bar",
@@ -1123,6 +1264,7 @@ ui <- page_navbar(
         span(class = "fb-label", "Sort queue by"),
         selectInput("sort_order", NULL,
           choices  = c("Default order" = "default",
+                       "Highest match first" = "score",
                        "Name A to Z"   = "name",
                        "By category"   = "category"),
           selected = "default", width = "150px"
@@ -1193,7 +1335,7 @@ ui <- page_navbar(
 
   # ---- TAB 2: Threshold Tuner (S7 S8) ----------------------------------------
   nav_panel(
-    title = "Threshold Tuner", icon = icon("sliders"),
+    title = "Threshold", value = "Threshold Tuner", icon = icon("sliders"),
     layout_columns(
       col_widths = c(4, 8), gap = "1rem",
 
@@ -1231,7 +1373,7 @@ ui <- page_navbar(
 
   # ---- TAB 3: Data Quality (S9) -----------------------------------------------
   nav_panel(
-    title = "Data Quality", icon = icon("chart-column"),
+    title = "Quality", value = "Data Quality", icon = icon("chart-column"),
 
     # Row 1: Missing heatmap + Category distribution side by side
     layout_columns(
@@ -1286,7 +1428,7 @@ ui <- page_navbar(
 
   # ---- Navbar right: guided tour ----------------------------------------------
   nav_spacer(),
-  nav_item(actionButton("tour_btn", "Guided tour", icon = icon("circle-question"), class = "btn-tour"))
+  nav_item(actionButton("tour_btn", "Tour", icon = icon("circle-question"), class = "btn-tour", title = "Guided tour"))
 )
 
 # -- 4. SERVER -----------------------------------------------------------------
@@ -1315,9 +1457,10 @@ server <- function(input, output, session) {
   # Update category choices on dataset switch
   observe({
     cats <- if (input$dataset == "text") cats_text else cats_num
+    pc <- isolate(pending_cat()); if (!is.null(pc)) isolate(pending_cat(NULL))
     updateSelectInput(session, "category",
       choices  = c("All categories" = "all", cats),
-      selected = "all"
+      selected = if (!is.null(pc) && pc %in% c("all", cats)) pc else "all"
     )
   })
 
@@ -1334,8 +1477,11 @@ server <- function(input, output, session) {
   # Drill-down filter set from the Missing-fields heatmap (field name or NULL)
   missing_filter <- reactiveVal(NULL)
 
-  observeEvent(input$dataset, { sel_product(NULL); sel_candidate(NULL); missing_filter(NULL) },
-               ignoreInit = TRUE)   # don't wipe the start-up pre-selection
+  observeEvent(input$dataset, {
+    sel_product(NULL); sel_candidate(NULL); missing_filter(NULL)
+    pr <- pending_review()   # set when a decision is reopened from the dashboard
+    if (!is.null(pr)) { pending_review(NULL); select_review(pr) }
+  }, ignoreInit = TRUE)   # don't wipe the start-up pre-selection
   observeEvent(input$clear_missing_filter, missing_filter(NULL))
 
   # Data Quality -> Validation drill-down: category bar click
@@ -1384,6 +1530,10 @@ server <- function(input, output, session) {
     }
     if (input$sort_order == "name" && "name" %in% colnames(res))
       res <- res %>% arrange(name)
+    else if (input$sort_order == "score") {
+      best <- attr(thr_eval_r()[[input$dataset]], "best")
+      res <- res[order(-coalesce(unname(best[res$pid]), 0)), , drop = FALSE]
+    }
     else if (input$sort_order == "category")
       res <- res %>% arrange(cat_display)
     res
@@ -1491,6 +1641,7 @@ server <- function(input, output, session) {
       selection = list(mode = "single", selected = if (is.na(cur)) NULL else cur),
       rownames = FALSE,
       options   = list(pageLength = if (is.na(cur)) 10 else 8, dom = "ftp",
+                       displayStart = if (is.na(cur)) 0 else (ceiling(cur / 8) - 1) * 8,
                        language   = list(search = "Filter:"))
     )
   })
@@ -1571,20 +1722,8 @@ server <- function(input, output, session) {
     if (is.null(prod)) return(NULL)
 
     cand <- sel_candidate()
-    prod_name <- if (input$dataset == "text") prod$name %||% "" else prod$cat_display %||% ""
 
     tagList(
-
-      # Compact product banner with the way back to the full queue
-      div(class = "prod-banner",
-        icon("box-archive", class = "prod-icon"),
-        span(class = "prod-id", prod$pid),
-        span(class = "text-muted", "|"),
-        span(class = "prod-name", prod_name),
-        span(class = "lbl-pending ms-auto", "unvalidated"),
-        actionButton("back_to_queue", HTML("&times; Back to full queue"), class = "btn-back",
-                     title = "Clear the selection and show the full queue")
-      ),
 
       # Step 3 — Merged side-by-side comparison (pending LEFT + candidate RIGHT)
       #          Only shown after a candidate is selected
@@ -1605,7 +1744,11 @@ server <- function(input, output, session) {
 
       # Step 4 — Decision
       div(class = "dec-card", id = "step4_card",
-        div(class = "dec-hdr", "Step 4 — Your decision"),
+        div(class = "dec-hdr",
+          span("Step 4 — Your decision"),
+          actionButton("confirm_decision", "Confirm decision",
+            class = "btn btn-confirm-hdr", icon = icon("check"),
+            title = "Save this decision (Enter)")),
         div(class = "dec-body", uiOutput("decision_ui"))
       )
     )
@@ -1619,7 +1762,7 @@ server <- function(input, output, session) {
 
     tagList(
       # Step 2 — Candidates
-      div(class = "pg-card step-card", id = "step2_card", style = "margin-top: 1rem;",
+      div(class = "pg-card step-card", id = "step2_card", style = "margin-top: 10px;",
         div(class = "pg-hdr",
           span(if (input$dataset == "text")
             "Step 2 — Closest text matches" else
@@ -1655,10 +1798,6 @@ server <- function(input, output, session) {
     on    <- !is.null(sel_product()) && !queue_expanded()
     extra <- if (input$dataset == "text") c(2, 3) else c(5, 6, 7)
     session$sendCustomMessage("valSplit", list(on = on, extra = as.list(extra)))
-  })
-  observeEvent(input$back_to_queue, {
-    sel_product(NULL); sel_candidate(NULL)
-    selectRows(queue_proxy, NULL)
   })
 
   # "Expand queue" — full-width browsing without losing the current product
@@ -1768,7 +1907,9 @@ server <- function(input, output, session) {
     })
     div(
       div(class = "nut-head",
-        span(tags$b("Nutrition / 100 g"), "  ·  ", prod$pid, " | ", cand$pid),
+        span(tags$b("Nutrition / 100 g"),
+             plaus_badge(list(pending = pn, candidate = cn)),
+             "  ·  ", prod$pid, " | ", cand$pid),
         if (input$dataset == "text")
           span(paste0("pending: ", nut$p$src, "  ·  candidate: ", nut$c$src))
       ),
@@ -1786,29 +1927,39 @@ server <- function(input, output, session) {
         list(label = "Name",     key = "name"),
         list(label = "Brand",    key = "brands"),
         list(label = "Barcode",  key = "barcode"),
-        list(label = "Category", key = "categories"),
-        list(label = "Source",   key = "bron")
+        list(label = "Category · Source", key = "categories", src = "bron")
       )
       rows <- lapply(fields, function(f) {
         cc <- classify_cell(prod[[f$key]], cand[[f$key]], field = f$key)
         show <- function(v) if (v == "—") tags$em(class = "cmp-neutral", "—")
                             else if (f$key == "name") HTML(highlight_keywords(v)) else v
+        # Combined row: category (compared) · source (context only, muted)
+        with_src <- function(v, rec) if (is.null(f$src)) show(v) else {
+          sv <- rec[[f$src]] %||% NA
+          tagList(show(v), span(class = "cs-sep", "·"),
+                  if (is.na(sv)) tags$em(class = "cmp-neutral", "—") else span(class = "cs-src", sv))
+        }
         tags$tr(
           tags$td(class = "fw-semibold text-muted", style = "width:18%;", f$label),
-          tags$td(style = "width:41%;", show(cc$pv)),
-          tags$td(class = cc$cls, style = "width:41%;", show(cc$cv))
+          tags$td(style = "width:41%;", with_src(cc$pv, prod)),
+          tags$td(class = cc$cls, style = "width:41%;", with_src(cc$cv, cand))
         )
       })
 
-      # Formulation flags: form / claim / flavour keywords. A flag on only one
-      # side is terracotta — the classic "same brand, different product" trap.
-      kp <- find_keywords(prod$name); kc <- find_keywords(cand$name)
+      # Clinical flags (diet / allergen, macro claims, form, pack size). Green =
+      # on both products; terracotta = on one side only, or a conflicting pack
+      # size — the classic "same brand, different product" trap.
+      kp <- extract_clinical_flags(prod$name); kc <- extract_clinical_flags(cand$name)
       pills <- function(mine, other) {
-        if (!length(mine)) return(tags$em(class = "cmp-neutral", "none"))
-        lapply(mine, function(k) span(
-          class = paste("kw-pill", if (k %in% other) "kw-same" else "kw-diff"),
-          title = if (k %in% other) "On both products" else "Only on this product — check before merging",
-          sub("^[a-z]+:", "", k)))
+        if (!nrow(mine)) return(tags$em(class = "cmp-neutral", "none"))
+        tags$span(class = "kw-pills", lapply(seq_len(nrow(mine)), function(i) {
+          same <- mine$key[i] %in% other$key
+          tip  <- if (same) "On both products"
+                  else if (mine$group[i] == "pack" && any(other$group == "pack"))
+                    paste0("Pack size conflicts with ", paste(other$label[other$group == "pack"], collapse = ", "))
+                  else "Only on this product — check before merging"
+          span(class = paste("kw-pill", if (same) "kw-match" else "kw-diff"), title = tip, mine$label[i])
+        }))
       }
       flag_row <- tags$tr(
         tags$td(class = "fw-semibold text-muted", "Flags"),
@@ -1846,17 +1997,28 @@ server <- function(input, output, session) {
                        hint(paste0("Text-only score would be ", pct(score_text(prod, cand)), "."))))
       } else {
         parts <- c(W_NAME * p$name, W_BRAND * p$brand, W_CAT * p$cat)
+        # Missing brand = neutral half-credit, not a match: muted grey, never brand blue
+        is_blank <- function(x) is.null(x) || is.na(x[1]) || !nzchar(trimws(as.character(x[1])))
+        brand_missing_both <- is_blank(prod$brands_search) && is_blank(cand$brands_search)
+        brand_neutral <- !p$brand_known
         seg <- data.frame(
-          lab = c("Name", "Brand", "Category", "Not matched"),
+          lab = c("Name", if (brand_neutral) "Brand (missing)" else "Brand", "Category", "Not matched"),
           val = c(parts, max(0, 1 - sum(parts))),
-          col = c(PAL$primary, "rgba(27,67,50,.62)", "rgba(27,67,50,.32)", PAL$border),
+          col = c(PAL$primary, if (brand_neutral) PAL$bar_muted else "rgba(59,143,217,.62)",
+                  "rgba(59,143,217,.32)", PAL$border),
           tip = c(
             paste0("<b>Name similarity: ", pct(W_NAME * p$name), " of 60%</b><br>",
                    "Jaro-Winkler similarity of the names = ", round(p$name, 2), "<br>",
                    hint("Character-level; rewards shared prefixes, not shared meaning.")),
-            paste0("<b>Brand: ", pct(W_BRAND * p$brand), " of 25%</b><br>",
-                   if (p$brand_known) paste0("Brand similarity = ", round(p$brand, 2))
-                   else "Brand missing on one side → neutral 0.5 (half credit)"),
+            if (brand_missing_both)
+              paste0("<b>Brand (missing)</b><br>",
+                     "Neither product has a brand — neutral half-credit (12.5% of 25%) applied")
+            else if (brand_neutral)
+              paste0("<b>Brand (missing)</b><br>",
+                     if (is_blank(prod$brands_search)) "Pending product" else "Candidate",
+                     " has no brand — neutral half-credit (12.5% of 25%) applied")
+            else paste0("<b>Brand: ", pct(W_BRAND * p$brand), " of 25%</b><br>",
+                        "Brand similarity = ", round(p$brand, 2)),
             paste0("<b>Category bonus: ", pct(W_CAT * p$cat), " of 15%</b><br>",
                    if (p$cat == 1) "Same category" else
                    if (is.na(prod$categories)) "Pending product has no category → no bonus" else "Different category"),
@@ -1924,20 +2086,109 @@ server <- function(input, output, session) {
   })
 
   # O7 — decision_ui [Q6 · C5]
-  # Suggested decision for the current pending product / candidate.
-  #   exact barcode match -> identical; best score < 65% -> new; otherwise similar.
-  suggest_decision <- function(prod, cand) {
-    if (input$dataset == "text" && !is.null(cand) &&
-        isTRUE(!is.na(prod$barcode) && !is.na(cand$barcode) && prod$barcode == cand$barcode))
-      return(list(val = "identical", why = "exact barcode match"))
-    best <- if (!is.null(cand)) cand$score else {
-      cs <- tryCatch(cands_for(prod), error = function(e) NULL)
-      if (is.null(cs) || !nrow(cs)) NA else max(cs$score, na.rm = TRUE)
+  # Suggested decision, built from clinical evidence rather than score alone:
+  #   identical — exact barcode (no form/dietary conflict), or >= 88% + same brand + no flag conflict
+  #   similar   — same brand (or >= 75% core-name overlap), same form, >= 1 variant flag differs
+  #   new       — < 70%, nothing above threshold, different brand + low overlap, or conflicting forms
+  norm_brand <- function(x) {
+    x <- if (is.null(x) || length(x) == 0 || is.na(x[1])) "" else as.character(x[1])
+    gsub("[^a-z0-9]", "", tolower(iconv(x, to = "ASCII//TRANSLIT", sub = "")))
+  }
+  # Share of the shorter name's core words (>= 3 letters, no pack sizes / flag
+  # words) found in the other name; near-spellings (Jaro-Winkler >= .9) count.
+  name_overlap <- function(a, b) {
+    core <- function(x) {
+      x <- tolower(gsub(PACK_RX, " ", as.character(x %||% ""), ignore.case = TRUE, perl = TRUE))
+      w <- unique(strsplit(gsub("[^[:alpha:]]+", " ", x), " ")[[1]])
+      w[nchar(w) >= 3]
     }
-    if (is.na(best) || best < .65)
-      return(list(val = "new", why = if (is.na(best)) "no candidate above the threshold"
-                                    else sprintf("best match only %d%%", round(100 * best))))
-    list(val = "similar", why = sprintf("%d%% match, no barcode match", round(100 * best)))
+    wa <- core(a); wb <- core(b)
+    if (!length(wa) || !length(wb)) return(0)
+    if (length(wa) > length(wb)) { t <- wa; wa <- wb; wb <- t }
+    mean(vapply(wa, function(w) any(1 - stringdist(w, wb, method = "jw") >= .9), logical(1)))
+  }
+  flavour_flags <- function(txt) {
+    k <- grep("^flavour:", find_keywords(txt), value = TRUE)
+    data.frame(key = k, label = tools::toTitleCase(sub("^flavour:", "", k)),
+               group = rep("flavour", length(k)), stringsAsFactors = FALSE)
+  }
+  set_diff_lbl <- function(x, y) unique(x$label[!(x$key %in% y$key)])
+
+  suggest_decision <- function(prod, cand) {
+    # during a dataset switch the old product can still be selected for one flush
+    req(startsWith(prod$pid, if (input$dataset == "text") "T-" else "N-"))
+    pct <- function(x) paste0(round(100 * x), "%")
+    picked <- !is.null(cand)
+    if (!picked) {
+      cs <- tryCatch(cands_for(prod), error = function(e) NULL)
+      if (is.null(cs) || !nrow(cs))
+        return(list(val = "new", why = "no validated record meets the similarity threshold"))
+      cand <- cs[1, , drop = FALSE]
+    }
+    score <- cand$score %||% NA
+    who   <- if (picked) cand$pid else paste0("best candidate ", cand$pid)
+
+    # Numerical dataset: no names, brands or barcodes — score + category only
+    if (input$dataset != "text") {
+      same_cat <- identical(prod$cat_display, cand$cat_display)
+      ev <- paste0(who, ": ", pct(score), " nutrient similarity, ",
+                   if (same_cat) "same category" else paste0("category ", prod$cat_display, " vs ", cand$cat_display))
+      val <- if (score >= .88 && same_cat) "identical" else if (score < .70 || !same_cat) "new" else "similar"
+      return(list(val = val, why = ev))
+    }
+
+    # Evidence
+    bp <- norm_brand(prod$brands_search %||% prod$brands); bc <- norm_brand(cand$brands_search %||% cand$brands)
+    brand_same <- nzchar(bp) && bp == bc
+    brand_diff <- nzchar(bp) && nzchar(bc) && bp != bc
+    pbar <- as.character(prod$barcode %||% ""); cbar <- as.character(cand$barcode %||% "")
+    bar_exact <- nzchar(pbar) && pbar == cbar
+    bar_clash <- nzchar(pbar) && nzchar(cbar) && pbar != cbar
+    ovl <- name_overlap(prod$name, cand$name)
+
+    fp <- rbind(extract_clinical_flags(prod$name), flavour_flags(prod$name))
+    fc <- rbind(extract_clinical_flags(cand$name), flavour_flags(cand$name))
+    form_p <- fp$label[fp$group == "form"]; form_c <- fc$label[fc$group == "form"]
+    form_conflict <- length(form_p) && length(form_c) && !setequal(form_p, form_c)
+    diet_p <- fp[fp$group %in% c("diet", "macro"), ]; diet_c <- fc[fc$group %in% c("diet", "macro"), ]
+    diet_conflict <- !setequal(diet_p$key, diet_c$key)
+    only_p <- set_diff_lbl(fp, fc); only_c <- set_diff_lbl(fc, fp)
+    variant_diff <- length(only_p) + length(only_c) > 0
+
+    # Plain-language evidence line
+    brand_txt <- if (brand_same) paste0("same brand (", prod$brands %||% bp, ")")
+                 else if (brand_diff) paste0("different brand (", prod$brands, " vs ", cand$brands, ")")
+                 else paste0("brand missing on ", if (!nzchar(bp) && !nzchar(bc)) "both sides"
+                                                  else if (!nzchar(bp)) "the pending product" else "the candidate")
+    bar_txt <- if (bar_exact) "exact barcode match" else if (bar_clash) "different barcodes"
+               else "no barcode to compare"
+    flag_txt <- if (form_conflict) paste0("product form conflicts (", paste(form_p, collapse = "/"),
+                                          " vs ", paste(form_c, collapse = "/"), ")")
+                else if (variant_diff) paste0("flags differ (",
+                  paste(c(if (length(only_p)) paste0("pending only: ", paste(only_p, collapse = ", ")),
+                          if (length(only_c)) paste0("candidate only: ", paste(only_c, collapse = ", "))),
+                        collapse = "; "), ")")
+                else if (nrow(fp) || nrow(fc)) "all detected flags match"
+                else "no flags detected"
+    evidence <- paste0(who, " — ", brand_txt, " · ", bar_txt, " · ", pct(score), " similarity · ",
+                       pct(ovl), " name overlap · ", flag_txt)
+    out <- function(val, lead) list(val = val, why = paste0(lead, ": ", evidence))
+
+    if (form_conflict)
+      return(out("new", "different product form"))
+    if (bar_exact && !diet_conflict)
+      return(out("identical", "same barcode, no dietary conflict"))
+    if (!bar_clash && score >= .88 && brand_same && !variant_diff)
+      return(out("identical", "near-identical name, same brand, no conflicting flags"))
+    if (score < .70)
+      return(out("new", "similarity below 70%"))
+    if ((brand_same || ovl >= .75) && variant_diff)
+      return(out("similar", "related product with a variant difference"))
+    if (brand_diff && ovl < .75)
+      return(out("new", "different brand and low name overlap"))
+    if (brand_same || ovl >= .75)
+      return(out("similar", "related product but not a confirmed duplicate — check the name closely"))
+    out("new", "no brand match and low name overlap")
   }
 
   DECISIONS <- list(
@@ -1956,13 +2207,16 @@ server <- function(input, output, session) {
     prod <- sel_product(); req(prod)
     cand <- sel_candidate()
     sug  <- suggest_decision(prod, cand)
+    prev <- tail(log_data()$decision[log_data()$pid == prod$pid], 1)   # already decided this session?
+    pick <- if (length(prev)) prev else sug$val
     card <- function(d) tags$label(class = "dcard",
       title = if (d$val == sug$val) paste("Suggested:", sug$why),
       tags$input(type = "radio", name = "disposition", value = d$val, class = "dcard-input",
-                 checked = if (d$val == sug$val) NA),
+                 checked = if (d$val == pick) NA),
       # Same-height top row on every card (pill or empty), so icons and titles
       # line up whichever card carries the Suggested pill.
-      span(class = "dcard-top", if (d$val == sug$val) span(class = "dcard-sug", "Suggested")),
+      span(class = "dcard-top", if (d$val == sug$val) span(class = "dcard-sug", "Suggested"),
+           if (length(prev) && d$val == prev) span(class = "dcard-prev", "Saved")),
       span(class = "dcard-title", d$title),
       span(class = "dcard-sub", d$sub)
     )
@@ -1971,12 +2225,9 @@ server <- function(input, output, session) {
           class = "form-group shiny-input-radiogroup shiny-input-container dcard-grid",
           lapply(DECISIONS, card)),
       div(class = "dcard-why",
-          paste0("Suggested because: ", sug$why, ". Nothing is saved until you confirm.")),
-      uiOutput("decision_panel"),
-      div(class = "confirm-row",
-        actionButton("confirm_decision", "Confirm decision",
-          class = "btn btn-primary btn-confirm", icon = icon("check"))
-      )
+          tags$b(paste0("Suggested because ", sub(":.*", "", sug$why), ". ")),
+          sub("^[^:]*: ?", "", sug$why), ". Nothing is saved until you confirm."),
+      uiOutput("decision_panel")
     )
   })
 
@@ -2026,14 +2277,20 @@ server <- function(input, output, session) {
         no_cat_warn,
         if (!is.null(cand)) div(class = "small text-muted", "Linked to ", strong(cand$pid), " as a variant.")))
     }
+    # Genuinely new: category + three routes to complete, verified nutrition
     div(class = "new-panel",
       div(class = "row g-2 align-items-end",
-        div(class = "col-sm-6", cat_select),
-        div(class = "col-sm-6",
+        div(class = "col-sm-5", cat_select),
+        div(class = "col-sm-7", div(class = "nut-src-btns mb-3",
           actionButton("off_fetch", "Fetch Open Food Facts preview",
-            icon = icon("magnifying-glass"), class = "btn btn-sm btn-outline-primary w-100 mb-3"))),
+            icon = icon("magnifying-glass"), class = "btn btn-sm btn-outline-primary"),
+          if (input$dataset == "text")
+            actionButton("nubel_match", "Match from Nubel reference",
+              icon = icon("book-medical"), class = "btn btn-sm btn-outline-primary")))),
       no_cat_warn,
-      uiOutput("off_preview"))
+      uiOutput("off_preview"),
+      uiOutput("nubel_results"),
+      uiOutput("man_grid_ui"))
   })
 
   # Open Food Facts preview — only runs when the button is pressed
@@ -2055,12 +2312,18 @@ server <- function(input, output, session) {
     req(input$off_fetch > 0, identical(off_for(), sel_product()$pid))
     o <- off_preview_data()
     if (!isTRUE(o$found)) {
-      return(manual_nutrition_ui(o))
+      reason <- trimws(sub("[. ]+$", "", o$reason %||% "Not found"))
+      return(div(class = "off-card small",
+        paste0(toupper(substr(reason, 1, 1)), substring(reason, 2)),
+        ". Try the Nubel reference or enter the values in the grid below."))
     }
     fmt <- function(v) if (is.na(v)) "—" else format(round(v, 1))
     div(class = "off-card",
-      div(class = "off-title", o$name %||% "(unnamed)",
+      div(class = "off-title", span(o$name %||% "(unnamed)",
           if (nzchar(o$brand %||% "")) span(class = "text-muted fw-normal", paste0(" · ", o$brand))),
+          plaus_badge(list(`Open Food Facts` = o$nutr)),
+          actionButton("off_use", "Use these values", icon = icon("arrow-down"),
+                       class = "btn btn-sm btn-outline-primary ms-auto py-0")),
       div(class = "small text-muted mb-1",
         "Matched by ", o$method, " · ",
         tags$a(href = paste0("https://world.openfoodfacts.org/product/", o$code),
@@ -2069,44 +2332,126 @@ server <- function(input, output, session) {
         span(class = "text-muted", NUTR$label[i]), " ",
         strong(fmt(o$nutr[[NUTR$key[i]]])), tags$small(class = "text-muted", paste0(" ", NUTR$unit[i]))
       ))),
-      div(class = "small text-muted mt-1", "Preview only — saved with your decision as ",
-          strong("awaiting dietitian approval"), ".")
+      div(class = "small text-muted mt-1", "Preview only — click ", strong("Use these values"),
+          " to copy them into the grid, where you can correct them before confirming.")
     )
   })
 
-  # Open Food Facts fallback. When the live lookup fails or is empty, use local
-  # values where they exist (numeric records carry their own nutrients; text
-  # records have none), then show compact inputs so the dietitian can type or
-  # correct values per 100 g before confirming.
-  MAN <- c("energy", "protein", "carbohydrates", "sugar", "fat", "salt")
-  local_reference <- function(prod) {
-    if (input$dataset == "numeric") {
-      v <- record_nutrition(prod)$nutr
-      if (any(!is.na(v[MAN]))) return(list(nutr = v, src = paste("this record", prod$pid)))
-    }
-    NULL
+  # Nutrition per 100 g entered / verified at approval time (Genuinely new product).
+  # Sources: the record itself (numeric dataset), Open Food Facts, a Nubel
+  # reference entry, or the dietitian typing values. Typed values survive
+  # card switches (kept in man_store); a new source replaces them.
+  MAN <- c("energy", "protein", "carbohydrates", "sugar", "fat", "saturated_fatty_acid", "salt")
+  MAN_LBL <- setNames(paste0(NUTR$label, " (", NUTR$unit, ")"), NUTR$key)[MAN]
+  man_store <- new.env()
+  grid_src  <- reactiveVal(list(pid = NULL, v = NULL, src = ""))
+  man_open  <- reactiveVal(FALSE)
+
+  local_nutr <- function(prod) {
+    if (input$dataset == "numeric") record_nutrition(prod)$nutr
+    else setNames(rep(NA_real_, nrow(NUTR)), NUTR$key)
   }
-  manual_nutrition_ui <- function(o) {
+  set_grid <- function(v, src) {
     prod <- sel_product(); req(prod)
-    ref  <- local_reference(prod)
-    reason <- trimws(sub("[. ]+$", "", o$reason %||% "Not found"))
-    reason <- paste0(toupper(substr(reason, 1, 1)), substring(reason, 2))
-    msg <- if (!is.null(ref)) paste0(reason, ". Pre-filled from ", ref$src, " — check and correct below.")
-           else paste0(reason, ". No local reference either — enter values per 100 g below (optional).")
-    val <- function(k) { v <- ref$nutr[[k]] %||% NA; if (is.na(v)) NA else round(v, 1) }
-    lbl <- setNames(paste0(NUTR$label, " (", NUTR$unit, ")"), NUTR$key)
-    div(class = "off-card",
-      div(class = "small", msg),
-      div(class = "man-grid",
-        lapply(MAN, function(k) numericInput(paste0("man_", k), lbl[[k]], value = val(k),
-                                             min = 0, step = if (k == "energy") 1 else 0.1)))
-    )
+    man_store$pid <- prod$pid; man_store$typed <- list()
+    grid_src(list(pid = prod$pid, v = v, src = src))
+    man_open(TRUE)
   }
-  manual_nutrition_str <- function(off) {
-    if (isTRUE(off$found)) return("")
-    v <- vapply(MAN, function(k) suppressWarnings(as.numeric(input[[paste0("man_", k)]] %||% NA)), numeric(1))
-    if (all(is.na(v))) return("")
-    paste(paste0(NUTR$label[match(MAN, NUTR$key)], " ", ifelse(is.na(v), "—", format(v))), collapse = "; ")
+  observeEvent(sel_product(), {
+    prod <- sel_product(); man_store$pid <- prod$pid; man_store$typed <- list()
+    if (is.null(prod)) return(grid_src(list(pid = NULL, v = NULL, src = "")))
+    v <- local_nutr(prod)
+    grid_src(list(pid = prod$pid, v = v, src = if (any(!is.na(v[MAN]))) paste("record", prod$pid) else ""))
+    man_open(any(is.na(v[MAN])))   # expand straight away when nutrition is missing
+  }, ignoreNULL = FALSE)
+  # Record a value as typed only when it differs from what the grid was filled with
+  # (re-rendering the grid echoes the source values back through the inputs)
+  lapply(MAN, function(k) observeEvent(input[[paste0("man_", k)]], {
+    if (!identical(man_store$pid, sel_product()$pid)) return()
+    x  <- suppressWarnings(as.numeric(input[[paste0("man_", k)]] %||% NA))
+    g  <- isolate(grid_src())$v[[k]] %||% NA; g <- if (is.na(g)) NA else round(g, 1)
+    same <- (is.na(x) && is.na(g)) || (!is.na(x) && !is.na(g) && abs(x - g) < 1e-9)
+    man_store$typed[[k]] <- if (same) NULL else x
+  }, ignoreNULL = FALSE, ignoreInit = TRUE))
+  observeEvent(input$man_open_state, man_open(isTRUE(input$man_open_state)), ignoreInit = TRUE)
+
+  grid_values <- reactive({
+    vapply(MAN, function(k) suppressWarnings(as.numeric(input[[paste0("man_", k)]] %||% NA)), numeric(1))
+  })
+
+  output$man_grid_ui <- renderUI({
+    gs <- grid_src(); req(gs$pid)
+    typed <- if (identical(man_store$pid, gs$pid)) man_store$typed else list()
+    val <- function(k) {
+      t <- typed[[k]]; if (!is.null(t)) return(t)
+      v <- gs$v[[k]] %||% NA; if (is.na(v)) NA else round(v, 1)
+    }
+    tags$details(class = "man-details", open = if (isolate(man_open())) NA,
+      ontoggle = "Shiny.setInputValue('man_open_state', this.open)",
+      tags$summary(icon("pen-to-square"), "Enter / edit nutrition per 100 g",
+        span(class = "man-src", if (nzchar(gs$src)) paste0("· from ", gs$src) else "· empty"),
+        uiOutput("man_plaus", inline = TRUE)),
+      div(class = "man-body", div(class = "man-grid",
+        lapply(MAN, function(k) numericInput(paste0("man_", k), MAN_LBL[[k]], value = val(k),
+                                             min = 0, step = if (k == "energy") 1 else 0.1)))))
+  })
+  output$man_plaus <- renderUI(plaus_badge(list(Entered = as.list(grid_values()))))
+
+  observeEvent(input$off_use, {
+    o <- off_preview_data(); req(isTRUE(o$found))
+    set_grid(o$nutr, paste0("Open Food Facts · ", o$code))
+  })
+
+  # Nubel reference: validated text entries whose source is Nubel, ranked by name
+  nubel_for  <- reactiveVal(NULL)
+  nubel_hits <- eventReactive(input$nubel_match, {
+    prod <- sel_product(); req(prod)
+    ref <- text_data() %>% filter(active == 1, tolower(coalesce(bron, "")) == "nubel")
+    if (!nrow(ref)) return(ref)
+    pn <- tolower(prod$name_search %||% prod$name %||% "")
+    jw <- 1 - stringdist(pn, tolower(coalesce(ref$name_search, ref$name)), method = "jw")
+    ov <- vapply(ref$name, function(n) name_overlap(prod$name, n), numeric(1))
+    ref$score <- 0.6 * jw + 0.4 * ov
+    ref %>% arrange(desc(score)) %>% head(5)
+  })
+  observeEvent(input$nubel_match, nubel_for(sel_product()$pid))
+  output$nubel_results <- renderUI({
+    req(input$nubel_match > 0, identical(nubel_for(), sel_product()$pid))
+    h <- nubel_hits()
+    if (!nrow(h)) return(div(class = "off-card small", "No Nubel reference entries in the validated table."))
+    tags$ul(class = "nubel-list", lapply(seq_len(nrow(h)), function(i) tags$li(
+      span(span(class = "nb-name", h$name[i]), br(),
+           span(class = "nb-meta", paste0(h$pid[i], " · ", h$cat_display[i], " · ", round(100 * h$score[i]), "% name match",
+                                          if (!is.na(h$barcode[i])) " · has barcode" else ""))),
+      tags$button(class = "btn btn-outline-primary", "Use",
+        onclick = sprintf("Shiny.setInputValue('nubel_use', '%s', {priority: 'event'})", h$pid[i])))))
+  })
+  observeEvent(input$nubel_use, {
+    r <- text_data()[text_data()$pid == input$nubel_use, , drop = FALSE]; req(nrow(r) == 1)
+    o <- if (!is.na(r$barcode)) off_by_barcode(r$barcode) else list(found = FALSE)
+    if (isTRUE(o$found)) {
+      set_grid(o$nutr, paste0("Nubel ", r$pid, " (", r$name, ") via Open Food Facts"))
+      showNotification(paste0("Filled from Nubel entry ", r$pid, " — check the values."), type = "message")
+    } else {
+      set_grid(local_nutr(sel_product()), paste0("Nubel ", r$pid, " (", r$name, ")"))
+      showNotification(paste0("Nubel entry ", r$pid, " has no nutrient values stored here — ",
+                              "copy them from the Nubel table into the grid."), type = "warning", duration = 6)
+    }
+  })
+
+  # What gets saved with a "new" decision: the grid if it holds any value,
+  # otherwise the Open Food Facts preview values.
+  saved_nutrition_str <- function(off) {
+    v <- grid_values(); gs <- grid_src()
+    src <- if (any(!is.na(v))) {
+      edited <- length(man_store$typed) > 0 && identical(man_store$pid, gs$pid)
+      if (nzchar(gs$src)) paste0(gs$src, if (edited) " + dietitian edits") else "dietitian entry"
+    } else if (isTRUE(off$found)) { v <- vapply(MAN, function(k) off$nutr[[k]] %||% NA, numeric(1)); paste0("Open Food Facts · ", off$code) }
+    else return("")
+    p <- nutr_plausibility(as.list(v))
+    paste0("[", src, "] ",
+           paste(paste0(NUTR$label[match(MAN, NUTR$key)], " ", ifelse(is.na(v), "—", as.character(round(v, 1)))), collapse = "; "),
+           if (p$checked && !p$ok) " [plausibility check failed]" else "")
   }
 
   queue_proxy <- dataTableProxy("queue_table")
@@ -2126,7 +2471,8 @@ server <- function(input, output, session) {
     }
     off <- if (disp == "new" && isTRUE(input$off_fetch > 0) && identical(off_for(), prod$pid))
              tryCatch(off_preview_data(), error = function(e) NULL) else NULL
-    log_data(rbind(log_data(), data.frame(
+    prior <- log_data(); prior <- prior[prior$pid != prod$pid, , drop = FALSE]   # a re-review replaces the old decision
+    log_data(rbind(prior, data.frame(
       time      = format(Sys.time(), "%H:%M:%S"),
       pid       = prod$pid,
       candidate = if (!is.null(cand)) cand$pid else "—",
@@ -2134,7 +2480,7 @@ server <- function(input, output, session) {
       category  = if (disp != "identical") (input$new_category %||% "") else "",
       note      = if (disp == "similar") trimws(input$variant_note %||% "") else "",
       off_code  = if (isTRUE(off$found)) off$code else "",
-      nutrition = if (disp == "new") manual_nutrition_str(off) else "",
+      nutrition = if (disp == "new") saved_nutrition_str(off) else "",
       stringsAsFactors = FALSE
     )))
 
@@ -2374,7 +2720,7 @@ server <- function(input, output, session) {
     fx
   })
 
-  observeEvent(input$batch_fix_btn, {
+  open_batch_fix <- function() {
     all_fx <- mojibake_repairs(text_data())
     n_p <- sum(all_fx$active == 0); n_v <- sum(all_fx$active == 1)
     showModal(modalDialog(
@@ -2394,7 +2740,8 @@ server <- function(input, output, session) {
         if (nrow(all_fx) > 0) uiOutput("apply_btn_ui", inline = TRUE)
       )
     ))
-  })
+  }
+  observeEvent(input$batch_fix_btn, open_batch_fix())
 
   output$apply_btn_ui <- renderUI({
     actionButton("batch_fix_apply", paste0("Apply ", nrow(repairs_preview()), " repairs & re-score"),
@@ -2433,64 +2780,21 @@ server <- function(input, output, session) {
   # Guided tour (cicerone) ----------------------------------------------------
 
   # == Dashboard (landing page) =================================================
-  observeEvent(input$dash_go_validate, nav_select("main_nav", "Validation"))
+  # Two sections, one per dataset (text vs numerical); nothing is mixed.
+  go_validate <- function(k) {
+    updateSelectInput(session, "dataset", selected = k)
+    nav_select("main_nav", "Validation")
+  }
+  observeEvent(input$dash_go_validate, go_validate(input$dash_set %||% "text"))
 
   # plotly entrance animation (bars grow, lines draw) after a short stagger
   dash_animate <- function(p, delay = 0)
     htmlwidgets::onRender(p, sprintf("function(el){ dashAnimate(el, %d); }", delay))
-
-  dash_stats <- reactive({
-    tx <- text_data(); done <- log_data()
-    pend_t <- tx[tx$active == 0, ]; pend_n <- df_num[df_num$active == 0, ]
-    left_t <- sum(!(pend_t$pid %in% done$pid)); left_n <- sum(!(pend_n$pid %in% done$pid))
-    enc <- tryCatch(nrow(mojibake_repairs(tx) %>% filter(active == 0, field == "name")), error = function(e) 0L)
-    uncat <- sum(pend_t$cat_display == "(No category)") + sum(pend_n$cat_display == "(No category)")
-    list(pend_t = nrow(pend_t), pend_n = nrow(pend_n), left_t = left_t, left_n = left_n,
-         ref_t = sum(tx$active == 1), ref_n = sum(df_num$active == 1),
-         done = nrow(done), done_t = sum(grepl("^T-", done$pid)), done_n = sum(grepl("^N-", done$pid)),
-         enc = enc, uncat = uncat)
-  })
-
-  observe({
-    st <- dash_stats()
-    session$sendCustomMessage("countUp", list(
-      list(id = "dk_pending", value = st$left_t + st$left_n),
-      list(id = "dk_ref",     value = st$ref_t + st$ref_n),
-      list(id = "dk_done",    value = st$done),
-      list(id = "dk_issues",  value = st$uncat + st$enc)))
-  })
   fmt <- function(x) format(x, big.mark = ",")
-  output$dk_pending_sub <- renderText({ st <- dash_stats(); paste0(fmt(st$left_t), " text · ", fmt(st$left_n), " nutrition") })
-  output$dk_ref_sub     <- renderText({ st <- dash_stats(); paste0(fmt(st$ref_t), " text · ", fmt(st$ref_n), " nutrition") })
-  output$dk_done_sub    <- renderText({ st <- dash_stats()
-    paste0(round(100 * st$done / max(1, st$pend_t + st$pend_n), 1), "% of the queue reviewed") })
-  output$dk_issues_sub  <- renderText({ st <- dash_stats(); paste0(st$uncat, " uncategorized · ", st$enc, " encoding") })
 
-  # Pending queue by category — both datasets, stacked, top 10
-  output$dash_cat <- renderPlotly({
-    done <- log_data()$pid
-    pt <- text_data() %>% filter(active == 0, !(pid %in% done)) %>% count(cat_display, name = "text")
-    pn <- df_num %>% filter(active == 0, !(pid %in% done)) %>% count(cat_display, name = "nutrition")
-    cc <- full_join(pt, pn, by = "cat_display") %>%
-      mutate(across(c(text, nutrition), ~ coalesce(.x, 0L)), total = text + nutrition) %>%
-      arrange(desc(total)) %>% head(10) %>% arrange(total)
-    if (!nrow(cc)) return(plotly_empty() %>% pal_plotly())
-    lv <- cc$cat_display
-    tick <- ifelse(lv == "(No category)", paste0("<b style='color:", PAL$accent, "'>", lv, "</b>"), lv)
-    plot_ly(cc, y = ~factor(cat_display, levels = lv), x = ~text, type = "bar", orientation = "h",
-            name = "Text / names", marker = list(color = PAL$primary),
-            hovertemplate = "%{y}<br>Text: %{x}<extra></extra>") %>%
-      add_trace(x = ~nutrition, name = "Nutrition", marker = list(color = "#74A88F"),
-                hovertemplate = "%{y}<br>Nutrition: %{x}<extra></extra>") %>%
-      layout(barmode = "stack", bargap = .35,
-             xaxis = list(title = "", range = c(0, max(cc$total) * 1.08), gridcolor = PAL$grid, zeroline = FALSE),
-             yaxis = list(title = "", tickvals = lv, ticktext = tick, automargin = TRUE),
-             legend = list(orientation = "h", x = 1, xanchor = "right", y = -0.1, yanchor = "top", font = list(size = 11), traceorder = "normal"),
-             margin = list(l = 10, r = 10, t = 6, b = 10)) %>%
-      pal_plotly() %>% dash_animate(250)
-  })
+  DEC_COL <- c(identical = PAL$slate, similar = "#93C5EE", new = PAL$primary)
+  DEC_LBL <- c(identical = "Identical duplicate", similar = "Similar but distinct", new = "New product")
 
-  # Review progress — two animated rings + next item
   ring <- function(pct, label, sub, color) {
     r <- 46; L <- 2 * pi * r; off <- L * (1 - pct / 100)
     div(class = "ring",
@@ -2505,101 +2809,209 @@ server <- function(input, output, session) {
          </svg>', r, L, off, round(pct), color, PAL$grid)),
       div(class = "ring-lbl", label), div(class = "ring-sub", sub))
   }
-  output$dash_progress <- renderUI({
-    st <- dash_stats()
-    nxt <- filtered_pending() %>% filter(!(pid %in% log_data()$pid)) %>% head(1)
-    tagList(
-      div(class = "ring-row",
-        ring(100 * st$done_t / max(1, st$pend_t), "Text / names",
-             paste0(st$done_t, " of ", st$pend_t, " decided"), PAL$primary),
-        ring(100 * st$done_n / max(1, st$pend_n), "Nutrition",
-             paste0(st$done_n, " of ", st$pend_n, " decided"), "#74A88F")),
-      div(class = "next-up",
-        div(div(class = "lbl", "Next up"),
-            div(class = "val", if (nrow(nxt)) paste0(nxt$pid, " · ", nxt$name %||% nxt$cat_display) else "Queue complete")),
-        actionButton("dash_go_validate2", "Continue", icon = icon("arrow-right"), class = "btn-dash-primary btn-sm"))
-    )
-  })
-  observeEvent(input$dash_go_validate2, nav_select("main_nav", "Validation"))
 
-  # Threshold trade-off — candidates per item vs threshold, both datasets
-  output$dash_thr_badge <- renderText(paste0("Threshold ", input$threshold, "%"))
-  output$dash_thr <- renderPlotly({
-    te <- thr_eval_r()
-    d <- bind_rows(te$text %>% mutate(set = "Text / names"), te$numeric %>% mutate(set = "Nutrition"))
-    t <- input$threshold
-    d$set <- factor(d$set, levels = c("Text / names", "Nutrition"))
-    at <- d %>% filter(Threshold == t) %>% arrange(set)
-    plot_ly(d, x = ~Threshold, y = ~cand_mean + 0.01, color = ~set, colors = c(PAL$primary, "#74A88F"),
-            type = "scatter", mode = "lines+markers", line = list(width = 2.5, shape = "spline"),
-            marker = list(size = 5),
-            hovertemplate = "%{fullData.name}<br>%{x}%: %{customdata:.2f} candidates / item<extra></extra>",
-            customdata = ~cand_mean) %>%
-      layout(shapes = list(list(type = "line", x0 = t, x1 = t, y0 = 0, y1 = 1, yref = "paper",
-                                line = list(color = PAL$accent, dash = "dash", width = 1.5))),
-             annotations = if (nrow(at)) list(list(x = t, y = 1.02, yref = "paper", yanchor = "bottom",
-               xanchor = if (t > 67) "right" else "left",
-               text = paste0(t, "% · ", paste0(tolower(sub(" / names", "", as.character(at$set))), " ",
-                             trimws(format(round(at$cand_mean, 1), big.mark = ",")), collapse = " · "), " per item"),
-               showarrow = FALSE, font = list(size = 10, color = PAL$accent))) else NULL,
-             xaxis = list(title = "Similarity threshold (%)", gridcolor = PAL$grid, zeroline = FALSE, dtick = 10),
-             yaxis = list(title = "Candidates / item", type = "log", gridcolor = PAL$grid, zeroline = FALSE),
-             legend = list(orientation = "h", x = 0, y = -0.28, font = list(size = 11)),
-             margin = list(l = 10, r = 10, t = 24, b = 10)) %>%
-      pal_plotly() %>% dash_animate(350)
+  for (k in names(DASH_SETS)) local({
+    k   <- k
+    cfg <- DASH_SETS[[k]]
+    col <- cfg$color
+    id  <- function(x) paste0(x, "_", k)
+    set_df  <- reactive(if (k == "text") text_data() else df_num)
+    set_log <- reactive({ ld <- log_data(); ld[startsWith(ld$pid, cfg$prefix), , drop = FALSE] })
+
+    stats <- reactive({
+      df <- set_df(); done <- set_log()
+      pend <- df[df$active == 0, ]
+      uncat <- sum(pend$cat_display == "(No category)")
+      # dataset-specific issue: broken encoding in names (text) / missing core nutrients (numeric)
+      other <- if (k == "text")
+        tryCatch(nrow(mojibake_repairs(df) %>% filter(active == 0, field == "name")), error = function(e) 0L)
+      else sum(!stats::complete.cases(pend[, CORE]))
+      list(pend = nrow(pend), left = sum(!(pend$pid %in% done$pid)), ref = sum(df$active == 1),
+           done = nrow(done), uncat = uncat, other = other)
+    })
+
+    observe({
+      st <- stats()
+      session$sendCustomMessage("countUp", list(
+        list(id = id("dk_pending"), value = st$left),
+        list(id = id("dk_ref"),     value = st$ref),
+        list(id = id("dk_done"),    value = st$done),
+        list(id = id("dk_issues"),  value = st$uncat + st$other)))
+    })
+    output[[id("dk_pending_sub")]] <- renderText({ st <- stats(); paste0("of ", fmt(st$pend), " pending ", cfg$short, " records") })
+    output[[id("dk_ref_sub")]]     <- renderText(if (k == "text") "validated food database" else "validated nutrient database")
+    output[[id("dk_done_sub")]]    <- renderText({ st <- stats()
+      paste0(round(100 * st$done / max(1, st$pend), 1), "% of the ", cfg$short, " queue reviewed") })
+    output[[id("dk_issues_sub")]]  <- renderText({ st <- stats()
+      paste0(st$uncat, " missing category · ", st$other, if (k == "text") " garbled names" else " missing nutrients") })
+
+    # Pending queue by category, top 10
+    output[[id("dash_cat")]] <- renderPlotly({
+      cc <- set_df() %>% filter(active == 0, !(pid %in% set_log()$pid)) %>% count(cat_display) %>%
+        arrange(desc(n))
+      if (!nrow(cc)) return(plotly_empty() %>% pal_plotly())
+      if (nrow(cc) > 6) cc <- bind_rows(head(cc, 6),
+        data.frame(cat_display = "All other categories", n = sum(cc$n[-(1:6)])))
+      cc <- cc[rev(seq_len(nrow(cc))), ]   # largest at the top; "All other" at the bottom
+      cc <- rbind(cc[cc$cat_display == "All other categories", ], cc[cc$cat_display != "All other categories", ])
+      lv <- cc$cat_display
+      tick <- ifelse(lv == "(No category)", paste0("<b style='color:", PAL$accent, "'>", lv, "</b>"), lv)
+      plot_ly(cc, y = ~factor(cat_display, levels = lv), x = ~n, type = "bar", orientation = "h",
+              marker = list(color = ifelse(lv == "(No category)", PAL$accent,
+                                    ifelse(lv == "All other categories", PAL$bar_muted, col))),
+              hovertemplate = "%{y}<br>Pending: %{x}<extra></extra>") %>%
+        layout(bargap = .35, showlegend = FALSE,
+               xaxis = list(title = "", range = c(0, max(cc$n) * 1.08), gridcolor = PAL$grid, zeroline = FALSE),
+               yaxis = list(title = "", tickvals = lv, ticktext = tick, automargin = TRUE),
+               margin = list(l = 10, r = 10, t = 6, b = 10)) %>%
+        pal_plotly() %>% dash_animate(250)
+    })
+
+    # Review progress — ring + next item of this dataset
+    output[[id("dash_progress")]] <- renderUI({
+      st <- stats()
+      nxt <- set_df() %>% filter(active == 0, !(pid %in% set_log()$pid)) %>% head(1)
+      nm  <- if (nrow(nxt)) (if (k == "text") nxt$name %||% nxt$cat_display else nxt$cat_display) else NULL
+      tagList(
+        div(class = "ring-row",
+          ring(100 * st$done / max(1, st$pend), cfg$label, paste0(st$done, " of ", fmt(st$pend), " decided"), col)),
+        div(class = "next-up",
+          div(div(class = "lbl", "Next up"),
+              div(class = "val", if (nrow(nxt)) paste0(nxt$pid, " · ", nm) else "Queue complete")),
+          actionButton(id("dash_continue"), "Continue", icon = icon("arrow-right"), class = "btn-dash-primary btn-sm"))
+      )
+    })
+    observeEvent(input[[id("dash_continue")]], go_validate(k))
+
+    # Where to start — three triage actions, each opens the matching workflow
+    output[[id("dash_triage")]] <- renderUI({
+      st   <- stats()
+      best <- attr(thr_eval_r()[[k]], "best")
+      left <- set_df() %>% filter(active == 0, !(pid %in% set_log()$pid))
+      n_hi <- sum(coalesce(unname(best[left$pid]), 0) >= .85)
+      n_uc <- sum(left$cat_display == "(No category)")
+      row <- function(action, ico, tone, title, sub, n)
+        tags$button(type = "button", class = paste("triage-row", tone), disabled = if (n == 0) NA,
+          onclick = sprintf("Shiny.setInputValue('dash_triage_go', '%s|%s', {priority: 'event'})", k, action),
+          span(class = "tr-ico", icon(ico)),
+          span(class = "tr-txt", span(class = "tr-title", title), span(class = "tr-sub", sub)),
+          span(class = "tr-go", if (n == 0) "Done" else icon("chevron-right")))
+      div(class = "triage-list",
+        if (k == "text")
+          row("repair", "wand-magic-sparkles", "tone-acc", paste0("Repair ", st$other, " garbled product names"),
+              "Preview and fix broken characters (Ã©, â€™) so names match correctly", st$other)
+        else
+          row("nutrients", "flask", "tone-acc", paste0("Complete ", st$other, " records missing core nutrients"),
+              "Open the missing-values view to see which nutrients are absent", st$other),
+        row("highconf", "bullseye", "tone-pri", paste0("Review ", n_hi, " high-confidence matches (≥ 85%)"),
+            "Opens Validate sorted by highest match score — likely quick duplicates", n_hi),
+        row("uncat", "tags", "tone-acc", paste0("Categorize ", n_uc, " uncategorized foods"),
+            "Opens Validate filtered to (No category)", n_uc))
+    })
+
+    # Completeness of pending records (% of pending rows with the field filled)
+    output[[id("dash_complete")]] <- renderPlotly({
+      p <- set_df() %>% filter(active == 0)
+      filled <- function(v) 100 * mean(!is.na(v) & nzchar(trimws(as.character(v))))
+      fields <- if (k == "text")
+        c(Name = "name", Brand = "brands", Category = "categories", Barcode = "barcode")
+      else c(Category = "categories", Energy = "energy", Protein = "protein", Fat = "fat",
+             Carbohydrates = "carbohydrates", Sugar = "sugar", Salt = "salt")
+      d <- data.frame(lab = names(fields), pct = vapply(fields, function(f) filled(p[[f]]), numeric(1)))
+      d <- d[rev(seq_len(nrow(d))), ]
+      plot_ly(d, y = ~factor(lab, levels = lab), x = ~pct, type = "bar", orientation = "h",
+              marker = list(color = ifelse(d$pct >= 70, col, PAL$accent)),
+              text = ~paste0(round(pct), "%"), textposition = "outside", cliponaxis = FALSE,
+              textfont = list(size = 11, color = PAL$text),
+              hovertemplate = "%{y}: %{x:.1f}% filled<extra></extra>") %>%
+        layout(xaxis = list(title = "", range = c(0, 112), gridcolor = PAL$grid, zeroline = FALSE, ticksuffix = "%"),
+               yaxis = list(title = "", automargin = TRUE), bargap = .4, showlegend = FALSE,
+               margin = list(l = 10, r = 20, t = 5, b = 20)) %>%
+        pal_plotly() %>% dash_animate(450)
+    })
   })
 
-  # Completeness of pending records (% of pending rows with the field filled)
-  output$dash_complete <- renderPlotly({
-    pt <- text_data() %>% filter(active == 0); pn <- df_num %>% filter(active == 0)
-    filled <- function(v) 100 * mean(!is.na(v) & nzchar(trimws(as.character(v))))
-    d <- data.frame(
-      field = c("Name", "Brand", "Category", "Barcode", "Category ", "All core nutrients"),
-      set   = c("Text", "Text", "Text", "Text", "Nutrition", "Nutrition"),
-      pct   = c(filled(pt$name), filled(pt$brands), filled(pt$categories), filled(pt$barcode),
-                filled(pn$categories), 100 * mean(stats::complete.cases(pn[, CORE]))))
-    d$lab <- paste0(d$set, " · ", trimws(d$field))
-    d <- d[rev(seq_len(nrow(d))), ]
-    plot_ly(d, y = ~factor(lab, levels = lab), x = ~pct, type = "bar", orientation = "h",
-            marker = list(color = ifelse(d$pct >= 70, PAL$primary, PAL$accent)),
-            text = ~paste0(round(pct), "%"), textposition = "outside", cliponaxis = FALSE,
-            textfont = list(size = 11, color = PAL$text),
-            hovertemplate = "%{y}: %{x:.1f}% filled<extra></extra>") %>%
-      layout(xaxis = list(title = "", range = c(0, 112), gridcolor = PAL$grid, zeroline = FALSE, ticksuffix = "%"),
-             yaxis = list(title = "", automargin = TRUE), bargap = .4, showlegend = FALSE,
-             margin = list(l = 10, r = 20, t = 5, b = 20)) %>%
-      pal_plotly() %>% dash_animate(450)
+  # "Decisions this session" tile -> list of this dataset's decisions; each one
+  # reopens in Validation so it can be reviewed and changed.
+  product_label <- function(pid) {
+    if (startsWith(pid, "T-")) { r <- text_data()[text_data()$pid == pid, ]; r$name %||% r$cat_display %||% "" }
+    else { r <- df_num[df_num$pid == pid, ]; r$cat_display %||% "" }
+  }
+  observeEvent(input$dash_open_done, {
+    k   <- input$dash_open_done
+    cfg <- DASH_SETS[[k]]
+    ld  <- log_data(); ld <- ld[startsWith(ld$pid, cfg$prefix), , drop = FALSE]
+    body <- if (!nrow(ld)) div(class = "dash-empty", icon("inbox"),
+        div(paste0("No ", cfg$short, " decisions yet this session.")),
+        div("Start validating and they will appear here."))
+      else {
+        ld <- ld[rev(seq_len(nrow(ld))), , drop = FALSE]
+        tags$ul(class = "done-list", lapply(seq_len(nrow(ld)), function(i) {
+          r <- ld[i, ]
+          tags$li(
+            span(class = "dot", style = paste0("background:", DEC_COL[[r$decision]])),
+            tags$b(r$pid), span(class = "nm", product_label(r$pid)),
+            span(DEC_LBL[[r$decision]]),
+            if (r$candidate != "—") span(class = "text-muted", paste0("→ ", r$candidate)),
+            span(class = "t", r$time),
+            tags$button(class = "btn btn-sm btn-outline-primary", "Review",
+              onclick = sprintf("Shiny.setInputValue('dash_review', '%s', {priority: 'event'})", r$pid)))
+        }))
+      }
+    showModal(modalDialog(title = paste0("Decisions this session · ", cfg$label), body,
+      size = "l", easyClose = TRUE, footer = modalButton("Close")))
   })
 
-  # Recent decisions — decision mix + live list
-  DEC_COL <- c(identical = PAL$slate, similar = "#74A88F", new = PAL$primary)
-  DEC_LBL <- c(identical = "Identical duplicate", similar = "Similar but distinct", new = "New product")
-  output$dash_mix <- renderPlotly({
-    ld <- log_data()
-    n <- vapply(names(DEC_LBL), function(k) sum(ld$decision == k), numeric(1))
-    plot_ly(x = unname(DEC_LBL), y = n, type = "bar", marker = list(color = unname(DEC_COL)),
-            text = n, textposition = "outside", cliponaxis = FALSE, textfont = list(size = 12, color = PAL$text),
-            hovertemplate = "%{x}: %{y}<extra></extra>") %>%
-      layout(yaxis = list(title = "", range = c(0, max(3, n) * 1.25), gridcolor = PAL$grid, zeroline = FALSE, dtick = max(1, ceiling(max(3, n) / 3))),
-             xaxis = list(title = "", tickfont = list(size = 10.5), categoryorder = "array", categoryarray = unname(DEC_LBL)),
-             bargap = .45, showlegend = FALSE,
-             transition = list(duration = 600, easing = "cubic-in-out"),
-             margin = list(l = 10, r = 10, t = 10, b = 10)) %>%
-      pal_plotly() %>% dash_animate(550)
+  # Overview triage actions
+  pending_cat <- reactiveVal(NULL)   # category to apply after a dataset switch resets the list
+  observeEvent(input$dash_triage_go, {
+    p <- strsplit(input$dash_triage_go, "|", fixed = TRUE)[[1]]; k <- p[1]; act <- p[2]
+    if (act == "repair") return(open_batch_fix())
+    if (act == "nutrients") {
+      updateSelectInput(session, "dataset", selected = k)
+      return(nav_select("main_nav", "Data Quality"))
+    }
+    missing_filter(NULL); sel_candidate(NULL)
+    cat_sel <- if (act == "uncat") "(No category)" else "all"
+    updateSelectInput(session, "sort_order", selected = if (act == "highconf") "score" else "default")
+    if (!identical(input$dataset, k)) {
+      pending_cat(cat_sel)
+      updateSelectInput(session, "dataset", selected = k)
+    } else {
+      updateSelectInput(session, "category", selected = cat_sel)
+    }
+    sel_product(NULL)
+    nav_select("main_nav", "Validation")
+    showNotification(if (act == "highconf") "Queue sorted by highest match score — start at the top."
+                     else "Queue filtered to products without a category.", type = "message", duration = 4)
   })
-  output$dash_recent <- renderUI({
-    ld <- log_data()
-    if (!nrow(ld)) return(div(class = "dash-empty", icon("inbox"),
-      div("No decisions yet this session."), div("Start validating and they will appear here live.")))
-    ld <- tail(ld, 6)[rev(seq_len(min(6, nrow(ld)))), ]
-    tags$ul(class = "recent-list", lapply(seq_len(nrow(ld)), function(i) {
-      r <- ld[i, ]
-      tags$li(style = sprintf("animation-delay:%.2fs", (i - 1) * .05),
-        span(class = "dot", style = paste0("background:", DEC_COL[[r$decision]])),
-        tags$b(r$pid), span(DEC_LBL[[r$decision]]),
-        if (r$candidate != "—") span(class = "text-muted", paste0("→ ", r$candidate)),
-        span(class = "t", r$time))
-    }))
+
+  # Reopen a decided product in Validation (dataset switch is applied first)
+  pending_review <- reactiveVal(NULL)
+  select_review <- function(pid) {
+    df  <- if (startsWith(pid, "T-")) text_data() else df_num
+    row <- df[df$pid == pid, , drop = FALSE]
+    req(nrow(row) == 1)
+    prev <- tail(log_data()[log_data()$pid == pid, , drop = FALSE], 1)
+    sel_product(row)
+    cand <- if (nrow(prev) && prev$candidate != "—") df[df$pid == prev$candidate, , drop = FALSE] else NULL
+    sel_candidate(if (!is.null(cand) && nrow(cand)) cand else NULL)
+    i <- match(pid, isolate(filtered_pending())$pid)
+    if (!is.na(i)) { selectPage(queue_proxy, ceiling(i / 8)); selectRows(queue_proxy, i) }
+    if (nrow(prev)) showNotification(paste0("Reviewing ", pid, " — previously saved as ",
+      tolower(DEC_LBL[[prev$decision]]), ". Confirm again to replace that decision."), type = "message", duration = 6)
+  }
+  observeEvent(input$dash_review, {
+    pid <- input$dash_review
+    k   <- if (startsWith(pid, "T-")) "text" else "numeric"
+    removeModal()
+    missing_filter(NULL)
+    updateSelectInput(session, "category", selected = "all")
+    if (!identical(input$dataset, k)) {
+      pending_review(pid)
+      updateSelectInput(session, "dataset", selected = k)
+    } else select_review(pid)
+    nav_select("main_nav", "Validation")
   })
 
   # Make sure there is something to show: pick the first queue item (and its
@@ -2651,7 +3063,7 @@ server <- function(input, output, session) {
              "Hover each segment to see how name, brand and category contribute to the similarity score.",
              position = "right", on_highlight_started = to_tab("Validation"))
       g$step("step3_card", "5 · Compare text, flags & nutrition",
-             "Terracotta = differs, green = matches, grey — = missing. Terracotta flags (e.g. pudding, light, a flavour) on only one side usually mean a different formulation.",
+             "Orange marks only differences that matter: brand, barcode, category, one-sided flags and meaningful nutrient gaps. Everything else stays plain; grey — = missing. Flags in terracotta (e.g. pudding, light, lactose-free, a different pack size) appear on only one side and usually mean a different formulation; green flags are on both.",
              position = "left", on_highlight_started = to_tab("Validation"))
     }
     if (!is.null(sel_product())) {
@@ -2663,7 +3075,7 @@ server <- function(input, output, session) {
            "This slider is synced with the Validation tab. Watch candidates per item and measured precision change.",
            position = "right", on_highlight_started = to_tab("Threshold Tuner"))
     g$step("curve_card", "8 · Read the curve",
-           "The terracotta callout follows your threshold; the green diamond marks the sweet spot where raising the threshold stops paying off.",
+           "The terracotta callout follows your threshold; the blue diamond marks the sweet spot where raising the threshold stops paying off.",
            position = "bottom", on_highlight_started = to_tab("Threshold Tuner"))
     g$init()$start()
   })
