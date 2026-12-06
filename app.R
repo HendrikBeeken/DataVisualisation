@@ -46,6 +46,22 @@ df_num <- df_num %>% mutate(
   cat_display = ifelse(is.na(categories) | categories == "", "(No category)", categories)
 )
 
+# Keep reviewer decisions separate from the source workbooks and across restarts.
+review_log_path <- file.path(getwd(), "review_log.csv")
+empty_review_log <- function() data.frame(
+  time = character(), pid = character(), candidate = character(), decision = character(),
+  category = character(), note = character(), off_code = character(), nutrition = character(),
+  stringsAsFactors = FALSE
+)
+load_review_log <- function(path) {
+  if (!file.exists(path)) return(empty_review_log())
+  saved <- read.csv(path, stringsAsFactors = FALSE, check.names = FALSE)
+  expected <- names(empty_review_log())
+  if (!all(expected %in% names(saved)))
+    stop("The saved review log has unexpected columns. Keep a backup and inspect review_log.csv before continuing.")
+  saved[expected]
+}
+
 cats_text <- sort(c(
   na.omit(unique(df_text$categories)),
   if (any(is.na(df_text$categories))) "(No category)" else character(0)
@@ -123,16 +139,11 @@ eval_thresholds <- function(df, kind) {
     out <- data.frame(
       Threshold = t,
       cand_mean = mean(above), cand_median = median(above),
-      n_labelled = length(lab), TP = NA_integer_, FN = NA_integer_, FP = NA_integer_,
-      precision = NA_real_, fn_ids = ""
+      n_labelled = length(lab), TP = NA_integer_, FN = NA_integer_, fn_ids = ""
     )
     if (length(lab) > 0) {
       hit <- vapply(seq_along(lab), function(k) any(S[truth[[k]], lab[k]] >= t / 100), logical(1))
-      tpc <- vapply(seq_along(lab), function(k) sum(S[truth[[k]],  lab[k]] >= t / 100), numeric(1))
-      fp  <- vapply(seq_along(lab), function(k) sum(S[!truth[[k]], lab[k]] >= t / 100), numeric(1))
-      out$TP <- sum(hit); out$FN <- sum(!hit); out$FP <- sum(fp)
-      # Precision = share of surfaced candidates (for labelled items) that are the true match
-      out$precision <- if (sum(tpc) + sum(fp) > 0) sum(tpc) / (sum(tpc) + sum(fp)) * 100 else NA_real_
+      out$TP <- sum(hit); out$FN <- sum(!hit)
       out$fn_ids <- paste(pend$pid[lab][!hit], collapse = ", ")
     }
     out
@@ -391,17 +402,19 @@ fix_mojibake <- function(s) {
   }, character(1), USE.NAMES = FALSE)
 }
 
-# All repairable cells in name/brands, as a long before/after table
+# All suspicious name/brand cells, including cases the automatic repair cannot reverse
 mojibake_repairs <- function(df) {
   empty <- data.frame(row = integer(), pid = character(), active = numeric(), field = character(),
-                      before = character(), after = character(), stringsAsFactors = FALSE)
+                      before = character(), after = character(), repairable = logical(),
+                      stringsAsFactors = FALSE)
   bind_rows(empty, lapply(c("name", "brands"), function(col) {
     hit <- which(has_mojibake(df[[col]]))
     if (!length(hit)) return(NULL)
+    suggested <- fix_mojibake(df[[col]][hit])
     data.frame(row = hit, pid = df$pid[hit], active = df$active[hit], field = col,
-               before = df[[col]][hit], after = fix_mojibake(df[[col]][hit]),
+               before = df[[col]][hit], after = suggested, repairable = !is.na(suggested),
                stringsAsFactors = FALSE)
-  })) %>% filter(!is.na(after))
+  }))
 }
 
 # Helper: classify a comparison cell (pending vs candidate)
@@ -620,13 +633,14 @@ app_css <- tags$style(HTML(paste0("
     border-top: 1px solid var(--border); padding-top: .7rem;
   }
 
-  /* Validation: progressive disclosure (full-width queue -> 5/7 split) */
+  /* Validation: show the queue first, then reveal one review stage at a time */
   .val-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 0fr);
               column-gap: 0; transition: all 0.25s ease; }
   .val-grid.split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 1rem; }
   .val-reveal { opacity: 0; transition: all 0.25s ease; }
   .val-grid.split .val-reveal { opacity: 1; }
-  .val-grid:not(.split) .val-reveal { display: none; }   /* expanded queue: no Step 2 underneath */
+  .val-grid.has-product .val-reveal { opacity: 1; }
+  .val-grid:not(.has-product) .val-reveal { display: none; }
   .val-left, .val-right { min-width: 0; transition: all 0.25s ease; }
   /* Validation workspace: tighter vertical rhythm so it fits ~900px */
   .val-grid .pg-card, .val-grid .dec-card { margin-bottom: 10px; }
@@ -935,6 +949,8 @@ app_css <- tags$style(HTML(paste0("
     text-transform: uppercase; letter-spacing: .06em; padding-top: .45rem;
   }
   .cmp-src { font-size: .7rem; color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; }
+  .score-strip { position: relative; z-index: 5; overflow: visible !important; }
+  .score-strip .pg-body, .score-strip .html-widget { overflow: visible !important; }
   .score-strip .pg-body { padding: .55rem 1.1rem .35rem; }
 
   /* Step 3 nutrition: compact 2-column grid instead of 7 stacked rows */
@@ -1075,15 +1091,18 @@ dash_section_ui <- function(k) {
       div(class = "pg-hdr", span(title), span(class = "q-badge", badge)),
       div(class = "pg-body", body))
   tagList(
+    if (k == "numeric") div(class = "card-note mb-3",
+      strong("Numerical scores are exploratory."),
+      " The workbook does not specify nutrient units or whether values are per 100 g, per serving, or another basis. Confirm these before using a score to judge product identity."),
     div(class = "dash-kpis",
       kpi("tone-alert",   .05, "pending", "Pending review"),
       kpi("tone-neutral", .12, "ref",     "Validated reference"),
-      kpi("tone-brand",   .19, "done",    "Decisions this session", click = TRUE),
+      kpi("tone-brand",   .19, "done",    "Saved decisions", click = TRUE),
       kpi("tone-alert",   .26, "issues",  "Data issues in queue")
     ),
     layout_columns(col_widths = c(8, 4), gap = "1rem",
       card(.3,  "Pending queue by category", "Top 6", plotlyOutput(id("dash_cat"), height = "230px")),
-      card(.36, "Review progress", "This session", uiOutput(id("dash_progress")))
+      card(.36, "Review progress", "Saved locally", uiOutput(id("dash_progress")))
     ),
     layout_columns(col_widths = c(6, 6), gap = "1rem",
       card(.42, "Where to start — Clinical triage", "Actions", uiOutput(id("dash_triage"))),
@@ -1146,7 +1165,10 @@ ui <- page_navbar(
       Shiny.addCustomMessageHandler('valSplit', function (m) {
         window.valSplit = { on: !!m.on, extra: m.extra || [] };
         var g = document.getElementById('val_grid');
-        if (g) g.classList.toggle('split', !!m.on);
+        if (g) {
+          g.classList.toggle('split', !!m.on);
+          g.classList.toggle('has-product', !!m.hasProduct);
+        }
         applyQueueMode();
         // after the 0.25s transition: let plotly / DT re-measure their widths
         setTimeout(function () { window.dispatchEvent(new Event('resize')); applyQueueMode(); }, 300);
@@ -1229,6 +1251,16 @@ ui <- page_navbar(
       )
     ),
 
+    tags$details(class = "pg-card mb-3", open = TRUE,
+      tags$summary(class = "pg-hdr", "How to use this dashboard"),
+      div(class = "pg-body",
+        tags$ol(class = "mb-2",
+          tags$li("Choose Text dataset or Numerical dataset. The two workbooks are reviewed separately."),
+          tags$li("Select a pending product in Validate and review the ranked candidates and comparison evidence."),
+          tags$li("Choose Identical, Similar but distinct, or New, then confirm. The dashboard saves the review and moves to the next undecided product."),
+          tags$li("For a new product, look up or enter nutrition values for a dietitian to verify.")),
+        p(class = "small text-muted mb-0", "A similarity score ranks candidates; it is not the probability that a candidate is identical. A person makes every decision."))),
+
     # One section per dataset: text (names, brands, barcodes) vs numerical
     # (nutrient values). Every KPI and chart below is scoped to its section.
     div(class = "dash-sets dash-anim", style = "--d:.03s",
@@ -1301,15 +1333,16 @@ ui <- page_navbar(
       )
     ),
 
+    uiOutput("dataset_notice"),
+
     tags$script("
       Shiny.addCustomMessageHandler('setThrLbl', function(v) {
         document.getElementById('thr_lbl').textContent = v + '%';
       });
     "),
 
-    # Master-detail layout with progressive disclosure: the queue is full width
-    # until a product is picked, then animates to 5/12 and the workspace (7/12)
-    # fades in. The .split class is toggled from the server (valSplit message).
+    # Start with only the pending queue. Candidate review appears below it;
+    # comparison opens after a candidate is selected, then the decision follows.
     div(id = "val_grid", class = "val-grid",
 
       # LEFT — Queue (Q1 · S1)
@@ -1328,7 +1361,7 @@ ui <- page_navbar(
         div(class = "val-reveal", uiOutput("workspace_left"))
       ),
 
-      # RIGHT — banner, Step 3, Step 4 (hidden until a product is selected)
+    # RIGHT — comparison or final decision, revealed at the relevant stage
       div(class = "val-right", uiOutput("workspace"))
     )
   ),
@@ -1351,9 +1384,11 @@ ui <- page_navbar(
                         ticks = FALSE, width = "100%", post = "%"),
             uiOutput("thr_kpis"),
             div(class = "card-note",
-              "Drag the slider above (or the one on the Validation tab) to update the chart and KPIs live.",
+              "A higher threshold shows fewer candidates; a lower one shows more. The score ranks candidates and is not a probability.",
               br(),
-              "No threshold change validates a product automatically."
+              "The curve estimates review workload. It cannot tell you whether matches are correct until representative examples have been reviewed.",
+              br(),
+              "Changing the threshold never validates a product automatically."
             )
           )
         )
@@ -1467,21 +1502,23 @@ server <- function(input, output, session) {
   # Reactive state (ST1, ST2)
   sel_product   <- reactiveVal(NULL)
   sel_candidate <- reactiveVal(NULL)
-  log_data      <- reactiveVal(data.frame(
-    time      = character(), pid = character(),
-    candidate = character(), decision = character(),
-    category  = character(), note = character(), off_code = character(), nutrition = character(),
-    stringsAsFactors = FALSE
-  ))
+  review_stage  <- reactiveVal("queue")  # queue -> candidates -> comparison -> decision
+  log_data      <- reactiveVal(load_review_log(review_log_path))
+  observeEvent(log_data(), {
+    tryCatch(write.csv(log_data(), review_log_path, row.names = FALSE, na = ""),
+      error = function(e) showNotification(
+        paste("Could not save the review log:", conditionMessage(e)),
+        type = "error", duration = NULL))
+  }, ignoreInit = TRUE)
 
   # Drill-down filter set from the Missing-fields heatmap (field name or NULL)
   missing_filter <- reactiveVal(NULL)
 
   observeEvent(input$dataset, {
-    sel_product(NULL); sel_candidate(NULL); missing_filter(NULL)
+    sel_product(NULL); sel_candidate(NULL); review_stage("queue"); missing_filter(NULL)
     pr <- pending_review()   # set when a decision is reopened from the dashboard
     if (!is.null(pr)) { pending_review(NULL); select_review(pr) }
-  }, ignoreInit = TRUE)   # don't wipe the start-up pre-selection
+  }, ignoreInit = TRUE)   # only reset when the user changes datasets
   observeEvent(input$clear_missing_filter, missing_filter(NULL))
 
   # Data Quality -> Validation drill-down: category bar click
@@ -1490,7 +1527,7 @@ server <- function(input, output, session) {
     req(cat_clicked)
     missing_filter(NULL)
     updateSelectInput(session, "category", selected = cat_clicked)
-    sel_product(NULL); sel_candidate(NULL)
+    sel_product(NULL); sel_candidate(NULL); review_stage("queue")
     nav_select("main_nav", "Validation")
     showNotification(paste0("Queue filtered to category: ", cat_clicked), type = "message", duration = 4)
   })
@@ -1507,7 +1544,7 @@ server <- function(input, output, session) {
     }
     missing_filter(field)
     updateSelectInput(session, "category", selected = "all")  # match the heatmap's whole-queue counts
-    sel_product(NULL); sel_candidate(NULL)
+    sel_product(NULL); sel_candidate(NULL); review_stage("queue")
     nav_select("main_nav", "Validation")
     showNotification(paste0("Queue filtered to ", n, " pending items missing '", field, "'."),
                      type = "message", duration = 4)
@@ -1545,6 +1582,17 @@ server <- function(input, output, session) {
     format(sum(df$active == 1), big.mark = ",")
   })
   output$kpi_done <- renderText(nrow(log_data()))
+
+  output$dataset_notice <- renderUI({
+    if (input$dataset == "numeric")
+      div(class = "card-note mb-3",
+        strong("Numerical scores are exploratory."),
+        " The workbook does not specify nutrient units or measurement basis. Confirm whether values are per 100 g, per serving, or another basis before relying on a ranking.")
+    else
+      div(class = "card-note mb-3",
+        strong("How to read a match score: "),
+        "it ranks candidates for review; it is not the probability that two products are identical. Check the field evidence before deciding.")
+  })
 
   # O1 — queue_bar [Q1] — all categories shown (now lives in Data Quality tab)
   output$queue_bar <- renderPlotly({
@@ -1612,13 +1660,6 @@ server <- function(input, output, session) {
     )
   })
 
-  # Start with the first pending item selected so the workspace is usable at once
-  # (the queue table reads this via isolate() and renders with that row selected).
-  isolate(tryCatch({
-    fp <- filtered_pending()
-    if (nrow(fp)) sel_product(fp[1, , drop = FALSE])
-  }, error = function(e) message("preselect failed: ", conditionMessage(e))))
-
   # O2 — queue_table [Q1]
   output$queue_table <- renderDT({
     df <- filtered_pending()
@@ -1656,6 +1697,7 @@ server <- function(input, output, session) {
       if (!identical(row$pid, sel_product()$pid)) {
         sel_product(row)
         sel_candidate(NULL)
+        review_stage("candidates")
       }
       queue_expanded(FALSE)   # picking a row from the expanded queue returns to review
     }
@@ -1701,7 +1743,10 @@ server <- function(input, output, session) {
   pick_candidate <- function(cands, idx) {
     if (length(idx) == 0) return()
     row <- cands[idx, , drop = FALSE]
-    if (!identical(row$pid, sel_candidate()$pid)) sel_candidate(row)
+    if (!identical(row$pid, sel_candidate()$pid)) {
+      sel_candidate(row)
+      review_stage("comparison")
+    }
   }
   observeEvent(input$txt_cand_rows_selected, pick_candidate(text_candidates(), input$txt_cand_rows_selected))
   observeEvent(input$num_cand_rows_selected, pick_candidate(numeric_candidates(), input$num_cand_rows_selected))
@@ -1717,52 +1762,52 @@ server <- function(input, output, session) {
   # Workspace (dynamic right panel)
   output$workspace <- renderUI({
     prod <- sel_product()
-
-    # Nothing to show (the column is collapsed) until a product is picked
-    if (is.null(prod)) return(NULL)
-
+    stage <- review_stage()
+    if (is.null(prod) || stage == "candidates") return(NULL)
     cand <- sel_candidate()
+    comparison_card <- if (!is.null(cand)) div(class = "pg-card step-card", id = "step3_card",
+      div(class = "pg-hdr",
+        span("Step 3 — Side-by-side comparison"),
+        span(class = "lbl-ok", paste0(round(cand$score * 100), "% match score"))
+      ),
+      div(class = "pg-body",
+        uiOutput("comparison_ui"),
+        if (input$dataset == "numeric") plotlyOutput("nutrient_bar", height = "160px")
+      ))
+
+    if (stage == "comparison" && !is.null(cand))
+      return(tagList(comparison_card,
+        div(class = "d-flex justify-content-end mb-3",
+          actionButton("continue_decision", "Continue to decision", icon = icon("arrow-right"),
+                       class = "btn btn-primary"))))
 
     tagList(
-
-      # Step 3 — Merged side-by-side comparison (pending LEFT + candidate RIGHT)
-      #          Only shown after a candidate is selected
-      if (!is.null(cand)) {
-        div(class = "pg-card step-card", id = "step3_card",
-          div(class = "pg-hdr",
-            span("Step 3 — Side-by-side comparison"),
-            span(class = "lbl-ok", paste0(round(cand$score * 100), "% match"))
-          ),
-          div(class = "pg-body",
-            uiOutput("comparison_ui"),
-            if (input$dataset == "numeric")
-              plotlyOutput("nutrient_bar", height = "160px")
-          )
-        )
-      } else div(class = "pg-card", div(class = "pg-body small text-muted",
-        "Pick a candidate in Step 2 to compare it side by side.")),
-
-      # Step 4 — Decision
+      if (!is.null(cand)) tags$details(class = "pg-card mb-2",
+        tags$summary(class = "pg-hdr", "Step 3 — Comparison (open to review)"),
+        div(class = "pg-body", uiOutput("comparison_ui"),
+            if (input$dataset == "numeric") plotlyOutput("nutrient_bar", height = "160px")))
+      else div(class = "pg-card mb-2",
+        div(class = "pg-body small text-muted", "No candidate is selected. You can reopen Step 2 to choose one, or record this as a new product.")),
       div(class = "dec-card", id = "step4_card",
         div(class = "dec-hdr",
           span("Step 4 — Your decision"),
           actionButton("confirm_decision", "Confirm decision",
             class = "btn btn-confirm-hdr", icon = icon("check"),
             title = "Save this decision (Enter)")),
-        div(class = "dec-body", uiOutput("decision_ui"))
-      )
+        div(class = "dec-body", uiOutput("decision_ui")))
     )
   })
 
-  # Left column under the queue: Step 2 candidates + score breakdown
+  # Step 2 is shown after a product is chosen. Earlier evidence can be reopened
+  # while making the final decision.
   output$workspace_left <- renderUI({
     prod <- sel_product()
     if (is.null(prod)) return(NULL)
     cand <- sel_candidate()
+    stage <- review_stage()
+    if (!stage %in% c("candidates", "comparison", "decision")) return(NULL)
 
-    tagList(
-      # Step 2 — Candidates
-      div(class = "pg-card step-card", id = "step2_card", style = "margin-top: 10px;",
+    candidates_card <- div(class = "pg-card step-card", id = "step2_card",
         div(class = "pg-hdr",
           span(if (input$dataset == "text")
             "Step 2 — Closest text matches" else
@@ -1773,12 +1818,9 @@ server <- function(input, output, session) {
             span(class = "q-badge", if (input$dataset == "text") "Q2" else "Q3")
           )
         ),
-        div(class = "pg-body", uiOutput("candidates_ui"))
-      ),
+        div(class = "pg-body", uiOutput("candidates_ui")))
 
-      # Score breakdown strip (slim) — how the candidate's score is built
-      if (!is.null(cand)) {
-        div(class = "pg-card score-strip", id = "score_strip",
+    score_card <- if (!is.null(cand)) div(class = "pg-card score-strip", id = "score_strip",
           div(class = "pg-body",
             div(class = "d-flex justify-content-between",
               span(class = "ss-lbl fw-semibold",
@@ -1786,23 +1828,32 @@ server <- function(input, output, session) {
                    else "What separates them? — share of nutrient distance"),
               span(class = "ss-lbl", paste0("Total ", round(cand$score * 100), "%"))
             ),
-            plotlyOutput("score_breakdown", height = "46px")
-          )
-        )
-      }
-    )
+            plotlyOutput("score_breakdown", height = "78px")
+          ))
+
+    if (stage == "decision")
+      return(tags$details(class = "pg-card mb-2",
+        tags$summary(id = "step2_card", class = "pg-hdr", "Step 2 — Candidate list (open to change selection)"),
+        div(class = "pg-body", uiOutput("candidates_ui"), score_card)))
+    tagList(candidates_card, if (stage == "comparison") score_card)
   })
 
   # Split / full-width queue. extra = 0-based queue columns shown only at full width.
   observe({
-    on    <- !is.null(sel_product()) && !queue_expanded()
+    has_product <- !is.null(sel_product()) && !queue_expanded()
+    on    <- has_product && review_stage() %in% c("comparison", "decision")
     extra <- if (input$dataset == "text") c(2, 3) else c(5, 6, 7)
-    session$sendCustomMessage("valSplit", list(on = on, extra = as.list(extra)))
+    session$sendCustomMessage("valSplit", list(on = on, hasProduct = has_product, extra = as.list(extra)))
   })
 
   # "Expand queue" — full-width browsing without losing the current product
   queue_expanded <- reactiveVal(FALSE)
-  observeEvent(sel_product(), if (is.null(sel_product())) queue_expanded(FALSE), ignoreNULL = FALSE)
+  observeEvent(sel_product(), {
+    if (is.null(sel_product())) {
+      queue_expanded(FALSE)
+      review_stage("queue")
+    }
+  }, ignoreNULL = FALSE)
   observeEvent(input$toggle_queue, queue_expanded(!queue_expanded()))
   output$queue_toggle <- renderUI({
     req(sel_product())
@@ -1815,18 +1866,28 @@ server <- function(input, output, session) {
   output$candidates_ui <- renderUI({
     cands <- if (input$dataset == "text") text_candidates() else numeric_candidates()
     if (is.null(cands) || nrow(cands) == 0) {
-      return(div(class = "alert alert-success border-0 mb-0 small",
-        icon("circle-check"), " No duplicates found above ",
-        strong(paste0(input$threshold, "%")),
-        " threshold. This product appears genuinely new."
+      return(tagList(
+        div(class = "alert alert-info border-0 mb-2 small",
+          icon("circle-info"), " No candidates meet the current ",
+          strong(paste0(input$threshold, "%")),
+          " cutoff. This does not prove the product is new; try a lower cutoff and check the available evidence."),
+        actionButton("candidate_as_new", "Continue without a match", icon = icon("arrow-right"),
+                     class = "btn btn-outline-primary btn-sm")
       ))
     }
     tagList(
-      # Hint only until a candidate is picked (the highlight says the rest)
       if (is.null(sel_candidate()))
-        div(class = "info-row", "Click a candidate row to load the side-by-side comparison below."),
-      if (input$dataset == "text") DTOutput("txt_cand") else DTOutput("num_cand")
+        div(class = "info-row", "Select a candidate to compare it in Step 3."),
+      if (input$dataset == "text") DTOutput("txt_cand") else DTOutput("num_cand"),
+      actionButton("candidate_as_new", "None looks right — continue as new", icon = icon("arrow-right"),
+                   class = "btn btn-link btn-sm px-0 mt-2")
     )
+  })
+
+  observeEvent(input$continue_decision, review_stage("decision"))
+  observeEvent(input$candidate_as_new, {
+    sel_candidate(NULL)
+    review_stage("decision")
   })
 
   # O3 — txt_cand [Q2]
@@ -1835,10 +1896,10 @@ server <- function(input, output, session) {
     show <- df %>%
       mutate(
         Score = paste0(round(score * 100), "%"),
-        Confidence = case_when(
-          score >= .90 ~ '<span class="sc-high">Very high</span>',
-          score >= .75 ~ '<span class="sc-mid">High</span>',
-          TRUE         ~ '<span class="sc-low">Moderate</span>'
+        `Score band` = case_when(
+          score >= .90 ~ '<span class="sc-high">Very high score</span>',
+          score >= .75 ~ '<span class="sc-mid">High score</span>',
+          TRUE         ~ '<span class="sc-low">Moderate score</span>'
         ),
         # Same source as Step 3: the candidate's own barcode field
         Barcode = ifelse(is.na(barcode) | !nzchar(barcode), "—",
@@ -1847,7 +1908,7 @@ server <- function(input, output, session) {
         name   = htmltools::htmlEscape(name),
         brands = ifelse(is.na(brands), "—", htmltools::htmlEscape(brands))
       ) %>%
-      select(pid, name, brands, Barcode, Score, Confidence) %>%
+      select(pid, name, brands, Barcode, Score, `Score band`) %>%
       rename(ID = pid, Product = name, Brand = brands)
     cs <- cand_selection(df)
     datatable(show,
@@ -1880,7 +1941,9 @@ server <- function(input, output, session) {
     }
     o <- off_by_barcode(r$barcode)
     if (isTRUE(o$found)) list(nutr = o$nutr, src = paste0("Open Food Facts · ", o$code))
-    else list(nutr = setNames(rep(NA_real_, nrow(NUTR)), NUTR$key), src = o$reason)
+    else list(nutr = setNames(rep(NA_real_, nrow(NUTR)), NUTR$key),
+              src = if (identical(o$reason, "no usable barcode"))
+                "no barcode; text records have no nutrition values" else o$reason)
   }
 
   cmp_nutrition <- reactive({
@@ -2056,9 +2119,10 @@ server <- function(input, output, session) {
         hovertext = detailed_explanations[i], hoverinfo = "text")
     }
     plt %>% layout(barmode = "stack", showlegend = FALSE, bargap = 0,
+                   hovermode = "closest", hoverdistance = 24,
                    xaxis = list(visible = FALSE, range = c(0, 1), fixedrange = TRUE),
                    yaxis = list(visible = FALSE, fixedrange = TRUE),
-                   margin = list(l = 0, r = 0, t = 0, b = 0)) %>%
+                   margin = list(l = 0, r = 0, t = 12, b = 12)) %>%
       pal_plotly()
   })
 
@@ -2120,6 +2184,8 @@ server <- function(input, output, session) {
     pct <- function(x) paste0(round(100 * x), "%")
     picked <- !is.null(cand)
     if (!picked) {
+      if (identical(review_stage(), "decision"))
+        return(list(val = "new", why = "no candidate selected — reviewer is treating this as a new product"))
       cs <- tryCatch(cands_for(prod), error = function(e) NULL)
       if (is.null(cs) || !nrow(cs))
         return(list(val = "new", why = "no validated record meets the similarity threshold"))
@@ -2207,7 +2273,7 @@ server <- function(input, output, session) {
     prod <- sel_product(); req(prod)
     cand <- sel_candidate()
     sug  <- suggest_decision(prod, cand)
-    prev <- tail(log_data()$decision[log_data()$pid == prod$pid], 1)   # already decided this session?
+    prev <- tail(log_data()$decision[log_data()$pid == prod$pid], 1)   # previously saved decision, if any
     pick <- if (length(prev)) prev else sug$val
     card <- function(d) tags$label(class = "dcard",
       title = if (d$val == sug$val) paste("Suggested:", sug$why),
@@ -2473,7 +2539,7 @@ server <- function(input, output, session) {
              tryCatch(off_preview_data(), error = function(e) NULL) else NULL
     prior <- log_data(); prior <- prior[prior$pid != prod$pid, , drop = FALSE]   # a re-review replaces the old decision
     log_data(rbind(prior, data.frame(
-      time      = format(Sys.time(), "%H:%M:%S"),
+      time      = format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
       pid       = prod$pid,
       candidate = if (!is.null(cand)) cand$pid else "—",
       decision  = disp,
@@ -2499,6 +2565,7 @@ server <- function(input, output, session) {
       selectPage(queue_proxy, ceiling(nxt / 8))
       selectRows(queue_proxy, nxt)
       sel_product(q[nxt, , drop = FALSE]); sel_candidate(NULL)
+      review_stage("candidates")
       showNotification(paste0(prod$pid, " saved as ", label, " → now reviewing ", q$pid[nxt]),
                        type = "message", duration = 4)
     }
@@ -2512,8 +2579,6 @@ server <- function(input, output, session) {
     t  <- input$threshold
     cm <- thr_curve()$cand_mean[thr_curve()$Threshold == t]
     ec <- if (length(cm)) format(round(cm, 1), big.mark = ",") else "—"
-    pr <- thr_curve()$precision[thr_curve()$Threshold == t]
-    ep <- if (length(pr) && !is.na(pr)) round(pr, 1) else "n/a "
     div(class = "row g-2",
       div(class = "col-6",
         div(class = "kpi-card tone-neutral",
@@ -2529,11 +2594,8 @@ server <- function(input, output, session) {
       ),
       div(class = "col-12 mt-1",
         div(class = "kpi-card tone-brand",
-          div(div(class = "kpi-num sm", if (is.numeric(ep)) paste0(ep, "%") else "n/a"),
-              div(class = "kpi-lbl",
-                  if (is.numeric(ep)) "Match precision (barcode-verified sample)"
-                  else if (input$dataset == "text") "Match precision — no candidates surface"
-                  else "Match precision — no ground truth for numeric data"))
+          div(div(class = "kpi-num sm", "Workload only"),
+              div(class = "kpi-lbl", "Match accuracy not established"))
         )
       )
     )
@@ -2545,15 +2607,14 @@ server <- function(input, output, session) {
 
     gt <- if (df$n_labelled[1] > 0) {
       paste0(
-        "<br><br><b>Barcode-verified duplicates (n = ", df$n_labelled, ")</b>",
-        "<br>Found (true positives): ", df$TP,
-        "<br>Missed (false negatives): ", df$FN,
+        "<br><br><b>Pending items sharing a barcode with a reference (n = ", df$n_labelled, ")</b>",
+        "<br>Same-barcode items surfaced: ", df$TP,
+        "<br>Same-barcode items not surfaced: ", df$FN,
         ifelse(df$FN > 0, paste0(" ", hint(df$fn_ids)), ""),
-        "<br>Wrong candidates surfaced (false positives): ", format(df$FP, big.mark = ","),
-        " ", hint(paste0("(", fmt(df$FP / df$n_labelled), " per item)"))
+        "<br>This does not measure overall precision: barcode differences do not prove products are different, and unreviewed items have no known outcome."
       )
     } else {
-      paste0("<br><br>", hint("False positive / negative counts need ground truth;<br>the numeric dataset has no barcodes to verify against."))
+      paste0("<br><br>", hint("No manually reviewed match labels are available for this dataset, so accuracy cannot be estimated."))
     }
     df$hover <- paste0(
       "<b>Threshold ", df$Threshold, "%</b>",
@@ -2571,17 +2632,16 @@ server <- function(input, output, session) {
     cur  <- df[df$is_cur, ]
     knee <- find_knee(df)
     kr   <- df[df$Threshold == knee, ]
-    prec_txt <- function(r) if (!is.na(r$precision))
-      paste0(round(r$precision, 1), "% precision · ", r$TP, "/", r$n_labelled, " known duplicates found")
-      else if (r$n_labelled > 0) "precision n/a (no candidates surface)"
-      else "precision n/a (no ground truth)"
+    observed_txt <- function(r) if (r$n_labelled > 0)
+      paste0(r$TP, "/", r$n_labelled, " same-barcode items surfaced (limited check)")
+      else "no manually reviewed examples; accuracy unavailable"
     flip_left <- t >= 75
     far_right <- t > 86   # no room right of the line: lift the callout, knee label stays left
     high_left <- !flip_left && log10(cur$y) > 2.5
     callout <- list(
       x = t, y = log10(cur$y), xref = "x", yref = "y",
       text = paste0("<b>At ", t, "%</b>: ", fmt(cur$cand_mean), " candidates/item surface",
-                    "<br>", prec_txt(cur)),
+                    "<br>", observed_txt(cur)),
       showarrow = TRUE, arrowhead = 0, arrowcolor = PAL$accent, arrowwidth = 1.2,
       # From 75% up the box flips to the LEFT of the dashed line, so it never
       # sits on top of the sweet-spot label (which then moves right, see below).
@@ -2598,8 +2658,8 @@ server <- function(input, output, session) {
     )
     knee_note <- list(
       x = knee, y = log10(kr$y), xref = "x", yref = "y",
-      text = paste0("<b>Sweet spot ≈ ", knee, "%</b><br>",
-                    "<span style='font-size:10px'>curve bends hardest here</span>"),
+      text = paste0("<b>Workload curve bends near ", knee, "%</b><br>",
+                    "<span style='font-size:10px'>This is not a recommended accuracy threshold.</span>"),
       showarrow = TRUE, arrowhead = 0, arrowcolor = PAL$primary,
       # Opposite side from the threshold callout. When the callout is flipped
       # left, the knee box starts just right of the dashed line (data coords),
@@ -2611,8 +2671,8 @@ server <- function(input, output, session) {
       font = list(size = 11, color = PAL$primary)
     )
     df$hover[df$Threshold == knee] <- paste0(df$hover[df$Threshold == knee],
-       "<br><br><b style='color:", PAL$primary, "'>Sweet spot</b>: point of maximum curvature —<br>",
-      "raising the threshold past here removes few extra candidates.")
+       "<br><br><b style='color:", PAL$primary, "'>Workload curve bend</b>: point of maximum curvature —<br>",
+      "raising the threshold past here removes fewer candidates. This does not indicate match accuracy.")
 
     plot_ly(df, x = ~Threshold, y = ~y, type = "scatter", mode = "lines+markers",
             line = list(color = PAL$primary, width = 2.5),
@@ -2623,7 +2683,7 @@ server <- function(input, output, session) {
       add_trace(data = kr, x = ~Threshold, y = ~y, type = "scatter", mode = "markers",
                 marker = list(symbol = "diamond-open", size = 20, color = PAL$primary,
                               line = list(width = 2.5)),
-                hoverinfo = "skip", inherit = FALSE, name = "Sweet spot") %>%
+                hoverinfo = "skip", inherit = FALSE, name = "Workload curve bend") %>%
       layout(
         showlegend = FALSE,
         xaxis = list(title = "Similarity threshold", ticksuffix = "%",
@@ -2706,31 +2766,49 @@ server <- function(input, output, session) {
     }
     cats <- text_data()$cat_display[fx$row]
     datatable(
-      data.frame(ID = fx$pid, `Product name (raw)` = fx$before, `After repair` = fx$after,
+      data.frame(ID = fx$pid, `Product name (raw)` = fx$before,
+                 `Suggested repair` = fx$after,
+                 Status = ifelse(fx$repairable, "Auto suggestion", "Manual correction needed"),
                  Category = cats, check.names = FALSE),
       rownames = FALSE,
       options = list(pageLength = 5, dom = "ftp", language = list(search = "Filter:"))
     )
   })
 
-  # Batch fix: preview modal with before/after, then apply + re-score
+  # Batch fix: review automatic suggestions and allow manual corrections before applying.
+  repair_overrides <- reactiveVal(data.frame(pid = character(), field = character(), after = character(),
+                                             stringsAsFactors = FALSE))
   repairs_preview <- reactive({
     fx <- mojibake_repairs(text_data())
     if (!isTRUE(input$fix_include_validated)) fx <- fx %>% filter(active == 0)
+    ov <- repair_overrides()
+    if (nrow(ov) && nrow(fx)) {
+      key <- paste(fx$pid, fx$field, sep = "|")
+      ov_key <- paste(ov$pid, ov$field, sep = "|")
+      ix <- match(key, ov_key)
+      has_override <- !is.na(ix)
+      fx$after[has_override] <- ov$after[ix[has_override]]
+    }
     fx
+  })
+  repairs_to_apply <- reactive({
+    fx <- repairs_preview()
+    fx %>% filter(!is.na(after), after != before)
   })
 
   open_batch_fix <- function() {
     all_fx <- mojibake_repairs(text_data())
     n_p <- sum(all_fx$active == 0); n_v <- sum(all_fx$active == 1)
+    repair_overrides(data.frame(pid = character(), field = character(), after = character(),
+                                stringsAsFactors = FALSE))
     showModal(modalDialog(
       title = "Repair UTF-8 encoding",
       size = "l", easyClose = TRUE,
       if (nrow(all_fx) == 0) p("Nothing to repair — all names and brands are clean.") else tagList(
         p(class = "small text-muted",
-          "Each value is re-encoded to its original bytes and decoded as UTF-8. ",
-          "Only values that convert cleanly are listed. Names and brands are both scored, so ",
-          "repairing the validated reference records too lets pending items match them."),
+          "Reversible fixes are suggested automatically. Edit the After cell for unresolved or incorrect suggestions, then review every row before applying. ",
+          "Keep readable Cyrillic or other valid language as-is: this repairs encoding, it does not translate. ",
+          "Names and brands both affect matching, so repairing validated references can also help candidates match."),
         checkboxInput("fix_include_validated",
           paste0("Also repair ", n_v, " validated reference values (recommended)"), value = TRUE),
         DTOutput("repairs_table")
@@ -2744,21 +2822,48 @@ server <- function(input, output, session) {
   observeEvent(input$batch_fix_btn, open_batch_fix())
 
   output$apply_btn_ui <- renderUI({
-    actionButton("batch_fix_apply", paste0("Apply ", nrow(repairs_preview()), " repairs & re-score"),
+    n <- nrow(repairs_to_apply())
+    if (n == 0) return(actionButton("batch_fix_apply", "No corrections to apply", disabled = TRUE,
+                                    class = "btn btn-outline-secondary"))
+    actionButton("batch_fix_apply", paste0("Apply ", n, " corrections & re-score"),
                  class = "btn btn-primary", icon = icon("check"))
   })
 
   output$repairs_table <- renderDT({
     fx <- repairs_preview()
     datatable(
-      data.frame(ID = fx$pid, Status = ifelse(fx$active == 0, "pending", "validated"),
-                 Field = fx$field, Before = fx$before, After = fx$after),
-      rownames = FALSE, options = list(pageLength = 8, dom = "ftp", language = list(search = "Filter:"))
+      data.frame(ID = fx$pid,
+                 Queue = ifelse(fx$active == 0, "Pending", "Validated"),
+                 Status = ifelse(fx$repairable, "Auto suggestion", "Manual correction needed"),
+                 Field = fx$field, Before = fx$before, After = fx$after,
+                 stringsAsFactors = FALSE, check.names = FALSE),
+      rownames = FALSE, editable = list(target = "cell", disable = list(columns = 0:4)),
+      options = list(pageLength = 8, dom = "tp", ordering = FALSE)
     )
   })
 
+  observeEvent(input$repairs_table_cell_edit, {
+    info <- input$repairs_table_cell_edit
+    req(info$col == 5)
+    fx <- repairs_preview()
+    req(info$row >= 1, info$row <= nrow(fx))
+    ov <- repair_overrides()
+    pid <- fx$pid[info$row]; field <- fx$field[info$row]
+    after <- as.character(info$value %||% "")
+    ix <- which(ov$pid == pid & ov$field == field)
+    if (length(ix)) ov$after[ix[1]] <- after
+    else ov <- rbind(ov, data.frame(pid = pid, field = field, after = after, stringsAsFactors = FALSE))
+    repair_overrides(ov)
+  })
+
   observeEvent(input$batch_fix_apply, {
-    fx <- repairs_preview(); req(nrow(fx) > 0)
+    fx <- repairs_to_apply(); req(nrow(fx) > 0)
+    invalid_names <- fx$field == "name" & !nzchar(trimws(fx$after))
+    if (any(invalid_names)) {
+      showNotification("A product name cannot be blank. Enter a readable name or leave that correction unapplied.",
+                       type = "warning", duration = 6)
+      return()
+    }
     d  <- text_data()
     for (col in c("name", "brands")) {
       f <- fx[fx$field == col, ]
@@ -2772,8 +2877,8 @@ server <- function(input, output, session) {
       ev <- thr_eval_r(); ev$text <- eval_thresholds(d, "text"); thr_eval_r(ev)
     })
     sel_product(NULL); sel_candidate(NULL)
-    showNotification(paste0("Repaired ", nrow(fx), " values (", sum(fx$active == 0), " pending). ",
-                            "Candidates and threshold curve re-scored. Changes last for this session only."),
+      showNotification(paste0("Applied ", nrow(fx), " reviewed text corrections (", sum(fx$active == 0), " pending). ",
+                            "Candidates and threshold curve re-scored. These repairs last for this session only."),
                      type = "message", duration = 6)
   })
 
@@ -2903,8 +3008,8 @@ server <- function(input, output, session) {
         else
           row("nutrients", "flask", "tone-acc", paste0("Complete ", st$other, " records missing core nutrients"),
               "Open the missing-values view to see which nutrients are absent", st$other),
-        row("highconf", "bullseye", "tone-pri", paste0("Review ", n_hi, " high-confidence matches (≥ 85%)"),
-            "Opens Validate sorted by highest match score — likely quick duplicates", n_hi),
+        row("highconf", "bullseye", "tone-pri", paste0("Review ", n_hi, " high-scoring matches (≥ 85%)"),
+            "Opens Validate sorted by highest match score — review the evidence before deciding", n_hi),
         row("uncat", "tags", "tone-acc", paste0("Categorize ", n_uc, " uncategorized foods"),
             "Opens Validate filtered to (No category)", n_uc))
     })
@@ -2931,7 +3036,7 @@ server <- function(input, output, session) {
     })
   })
 
-  # "Decisions this session" tile -> list of this dataset's decisions; each one
+  # "Saved decisions" tile -> list of this dataset's decisions; each one
   # reopens in Validation so it can be reviewed and changed.
   product_label <- function(pid) {
     if (startsWith(pid, "T-")) { r <- text_data()[text_data()$pid == pid, ]; r$name %||% r$cat_display %||% "" }
@@ -2942,7 +3047,7 @@ server <- function(input, output, session) {
     cfg <- DASH_SETS[[k]]
     ld  <- log_data(); ld <- ld[startsWith(ld$pid, cfg$prefix), , drop = FALSE]
     body <- if (!nrow(ld)) div(class = "dash-empty", icon("inbox"),
-        div(paste0("No ", cfg$short, " decisions yet this session.")),
+        div(paste0("No saved ", cfg$short, " decisions yet.")),
         div("Start validating and they will appear here."))
       else {
         ld <- ld[rev(seq_len(nrow(ld))), , drop = FALSE]
@@ -2958,7 +3063,7 @@ server <- function(input, output, session) {
               onclick = sprintf("Shiny.setInputValue('dash_review', '%s', {priority: 'event'})", r$pid)))
         }))
       }
-    showModal(modalDialog(title = paste0("Decisions this session · ", cfg$label), body,
+    showModal(modalDialog(title = paste0("Saved decisions · ", cfg$label), body,
       size = "l", easyClose = TRUE, footer = modalButton("Close")))
   })
 
@@ -2980,7 +3085,7 @@ server <- function(input, output, session) {
     } else {
       updateSelectInput(session, "category", selected = cat_sel)
     }
-    sel_product(NULL)
+    sel_product(NULL); review_stage("queue")
     nav_select("main_nav", "Validation")
     showNotification(if (act == "highconf") "Queue sorted by highest match score — start at the top."
                      else "Queue filtered to products without a category.", type = "message", duration = 4)
@@ -2996,6 +3101,7 @@ server <- function(input, output, session) {
     sel_product(row)
     cand <- if (nrow(prev) && prev$candidate != "—") df[df$pid == prev$candidate, , drop = FALSE] else NULL
     sel_candidate(if (!is.null(cand) && nrow(cand)) cand else NULL)
+    review_stage(if (!is.null(cand) && nrow(cand)) "comparison" else "decision")
     i <- match(pid, isolate(filtered_pending())$pid)
     if (!is.na(i)) { selectPage(queue_proxy, ceiling(i / 8)); selectRows(queue_proxy, i) }
     if (nrow(prev)) showNotification(paste0("Reviewing ", pid, " — previously saved as ",
@@ -3030,7 +3136,12 @@ server <- function(input, output, session) {
     }
     if (!is.null(sel_product()) && is.null(sel_candidate())) {
       cands <- tryCatch(cands_for(sel_product()), error = function(e) NULL)
-      if (!is.null(cands) && nrow(cands) > 0) sel_candidate(cands[1, , drop = FALSE])
+      if (!is.null(cands) && nrow(cands) > 0) {
+        sel_candidate(cands[1, , drop = FALSE])
+        review_stage("comparison")
+      } else review_stage("decision")
+    } else if (!is.null(sel_candidate())) {
+      review_stage("comparison")
     }
     session$sendCustomMessage("tourDelay", 1200)
   })
@@ -3055,7 +3166,7 @@ server <- function(input, output, session) {
            position = "right", on_highlight_started = to_tab("Validation"))
     if (!is.null(sel_product())) {
       g$step("step2_card", "3 · Inspect candidates",
-             "Closest validated records above the threshold, with barcode and confidence. Click one to compare.",
+             "Closest validated records above the threshold. Scores rank candidates for review; they are not probabilities. Click one to compare.",
              position = "right", on_highlight_started = to_tab("Validation"))
     }
     if (has_cand) {
@@ -3066,16 +3177,20 @@ server <- function(input, output, session) {
              "Orange marks only differences that matter: brand, barcode, category, one-sided flags and meaningful nutrient gaps. Everything else stays plain; grey — = missing. Flags in terracotta (e.g. pudding, light, lactose-free, a different pack size) appear on only one side and usually mean a different formulation; green flags are on both.",
              position = "left", on_highlight_started = to_tab("Validation"))
     }
-    if (!is.null(sel_product())) {
-      g$step("step4_card", "6 · Confirm a decision",
-             "Click a card or press 1, 2 or 3 — the 'Suggested' pill is a hint, nothing saves until you confirm. Enter saves and loads the next unreviewed product. The panel under the cards changes with your choice.",
+    if (has_cand) {
+      g$step("continue_decision", "6 · Continue to your decision",
+             "After checking the comparison, use this button to open the decision cards. You can reopen earlier steps to check the evidence.",
+             position = "right", on_highlight_started = to_tab("Validation"))
+    } else if (!is.null(sel_product())) {
+      g$step("step4_card", "6 · Record a decision",
+             "Choose whether this product is new. Nothing is saved until you confirm.",
              position = "left", on_highlight_started = to_tab("Validation"))
     }
     g$step("tuner_settings", "7 · Tune the threshold",
-           "This slider is synced with the Validation tab. Watch candidates per item and measured precision change.",
+             "This slider is synced with the Validation tab. Watch the estimated number of candidates per item change. Accuracy is not established by this curve.",
            position = "right", on_highlight_started = to_tab("Threshold Tuner"))
     g$step("curve_card", "8 · Read the curve",
-           "The terracotta callout follows your threshold; the blue diamond marks the sweet spot where raising the threshold stops paying off.",
+           "The terracotta callout follows your threshold; the blue diamond marks where the workload curve bends. It is not an accuracy recommendation.",
            position = "bottom", on_highlight_started = to_tab("Threshold Tuner"))
     g$init()$start()
   })
