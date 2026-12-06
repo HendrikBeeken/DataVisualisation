@@ -5,9 +5,10 @@ This Shiny app helps a reviewer work through unvalidated food products and inspe
 ## Start here
 
 1. Open `DataVisualisation.Rproj` in RStudio, or open this folder in RStudio.
-2. Open `app.R` and select **Run App**.
+2. Keep the two project workbooks next to `app.R`: `text_food.xlsx` and `numeric_food.xlsx`. The original datasets are intentionally not in this repository; use the copies supplied with the course/project.
+3. Open `app.R` and select **Run App**. On macOS/Linux, `bash run_dashboard.sh` is also available. In R, `shiny::runApp('.', port = 8080, launch.browser = TRUE)` starts the same app.
 
-The app loads `text_food.xlsx` and `numeric_food.xlsx` from this folder (or their `.rds` caches, if present). The two datasets stay separate. If required packages are missing, install them with the code below before starting the app. Online nutrition lookup needs internet access.
+The app loads both `.rds` caches when both exist; otherwise it reads the workbooks and creates local caches. If you replace or update the workbooks, remove both local `.rds` files so the new workbook contents are loaded. The two datasets stay separate. If required packages are missing, install them with the code below before starting the app. Online nutrition lookup needs internet access.
 
 ## Reviewer workflow
 
@@ -45,3 +46,24 @@ install.packages(c(
 ```
 
 `readxl` is needed when the `.rds` caches are absent. `cicerone` provides the guided tour.
+
+## Data loading and transformation
+
+- The application expects two course/project-provided Excel workbooks beside `app.R`: `text_food.xlsx` and `numeric_food.xlsx`. The text workbook supports product-name, brand, category and barcode review. The numerical workbook supports nutrient-value comparison. These files are not included here because the project submission must not publish the datasets. Obtain the authorized copies from the course/project materials.
+- At startup, `app.R` reads both `.rds` caches if both are available. If either cache is missing, it reads both Excel workbooks with `readxl` and writes fresh local `.rds` caches. Keep these caches local; `.gitignore` excludes both `.xlsx` and `.rds` files.
+- Each workbook is processed independently. The app adds an in-memory row number and a display key (`T-00001…` or `N-00001…`), converts `active` to an integer, and displays blank categories as `(No category)`. It does not join the two workbooks or create a cross-dataset product identity.
+- Text candidate scores combine Jaro–Winkler name similarity (60%), brand similarity (25%) and category agreement (15%). An exact barcode match is surfaced as a 100% match. Numeric scores use a normalized RMS distance across energy, protein, fat, carbohydrates, sugar and salt; missing nutrients are not filled with zero. Confirm units and measurement basis before interpreting these numeric scores as meaningful identity evidence.
+- The Data Quality batch fix can repair reversible UTF-8/Windows-1252 encoding damage and allows a reviewer to edit suggestions. Applied corrections exist only in the running app session; they do not rewrite the workbook or cache. Valid Cyrillic text is retained as-is rather than translated.
+- Confirmed review decisions are stored separately in a local `review_log.csv`. This is not a shared database. It relies on workbook row order for record keys, so keep the same workbook order while reusing a log.
+- Nutrition lookups query Open Food Facts only after a reviewer requests a lookup. Results are suggestions that must be checked. The project files do not contain representative reviewed match/non-match labels, so the app does not claim overall match accuracy, precision or recall.
+
+## Repository contents
+
+- `app.R` — Shiny interface, scoring, review workflow, threshold and data-quality views.
+- `README.md` — setup, workflow, data handling and limitations.
+- `Food_Validator_App_Guide.docx` — fuller user guide.
+- `Food_Validator_Change_Log.docx` — summary of app changes.
+- `Food_Validator_Presentation.pptx` — 20-minute presentation with speaker notes and demo timings.
+- `run_dashboard.sh` and `DataVisualisation.Rproj` — launch/project helpers.
+
+`app.R` contains section comments and explanations for the scoring, threshold evaluation, nutrient checks, encoding repair, UI and server workflow. Do not commit the source workbooks, RDS caches, or `review_log.csv`.
