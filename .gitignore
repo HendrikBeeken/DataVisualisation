@@ -2,3 +2,4 @@
 *.xlsx
 review_log.csv
 .Rproj.user
+*.rds
